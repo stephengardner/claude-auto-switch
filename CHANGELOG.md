@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## [2.6.34]
+
+### Fixed
+
+- **A session ccx moves to another account carries on by itself again.** Claude
+  Code 2.1.349 and later stops, at the first message after its login changes,
+  on "This session belongs to another account" (Exit, Change login, Copy, or
+  Continue and don't ask again), and nothing answers it in a session ccx
+  carries on unattended, so every move after a limit sat there until someone
+  came back. Each move now records Claude's own "Continue, and don't ask
+  again" answer in the session's folder before Claude reads it, for moves into
+  the account it moves to from every other account ccx holds. The session
+  keeps its id, so ccx goes on following it. A login ccx does not hold (one
+  signed in by hand with `/login`, or your own when it is not registered) is
+  still left to Claude's question, which warns that the conversation goes to
+  that account's organization. Answers already there are kept, and none of
+  this reaches your own `~/.claude.json`.
+- **A `~/.claude.json` that holds no object no longer breaks a session's
+  first start.** A file holding `null`, a list or a number was read as the
+  user's config and threw; it now counts as none, as a missing or unreadable
+  file already did.
+
 ## [2.6.33]
 
 ### Added

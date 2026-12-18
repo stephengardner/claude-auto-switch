@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { KeychainIo } from '../accounts/keychain-view.js';
@@ -77,12 +77,151 @@ describe("a move of a folder's login", () => {
 
       moveFolderLogin(dir, next, ctx, recordingStore([]));
 
-      const state = JSON.parse(readFileSync(path.join(dir, '.claude.json'), 'utf8')) as Record<string, unknown>;
+      const state = JSON.parse(readFileSync(path.join(dir, '.claude.json'), 'utf8')) as Record<
+        string,
+        unknown
+      >;
       expect(state).not.toHaveProperty('oauthAccount');
       expect(state).not.toHaveProperty('userID');
       expect(state.theme).toBe('dark');
     });
   }
+});
+
+describe('a move answers Claude\'s "This session belongs to another account" ahead of time', () => {
+  const signedIn = (n: string) => ({
+    accountUuid: `acct-${n}`,
+    organizationUuid: `org-${n}`,
+    emailAddress: `${n}@example.com`,
+  });
+  const key = (n: string) => `login:acct-${n}:org-${n}`;
+
+  /**
+   * Accounts a, b and c held by ccx (and any `others`, by name and login), the
+   * user's own login (not held), and a folder signed in as a.
+   */
+  function held(others: Record<string, unknown> = {}) {
+    const { home: root, ctx } = home();
+    const logins: Record<string, unknown> = {
+      a: signedIn('a'),
+      b: signedIn('b'),
+      c: signedIn('c'),
+      ...others,
+    };
+    const accounts = Object.entries(logins).map(([n, oauthAccount], i) => {
+      const dir = path.join(root, 'profiles', n);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount, userID: n }));
+      return { name: n, dir, priority: i + 1 };
+    });
+    mkdirSync(path.join(root, '.claude-auto-switch'), { recursive: true });
+    writeFileSync(
+      path.join(root, '.claude-auto-switch', 'accounts.json'),
+      JSON.stringify({ accounts }),
+    );
+    writeFileSync(
+      path.join(root, '.claude.json'),
+      JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: signedIn('me') }),
+    );
+    const dir = path.join(root, 'folder');
+    mkdirSync(dir, { recursive: true });
+    const state = path.join(dir, '.claude.json');
+    writeFileSync(
+      state,
+      JSON.stringify({ hasCompletedOnboarding: true, oauthAccount: signedIn('a'), userID: 'a' }),
+    );
+    const read = () => JSON.parse(readFileSync(state, 'utf8')) as Record<string, unknown>;
+    return { root, ctx, dir, state, read, dirOf: (n: string) => path.join(root, 'profiles', n) };
+  }
+
+  it('approves the move into the next account from every other account ccx holds, and from no other login', () => {
+    const s = held();
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+
+    expect(s.read().approvedAccountMoves).toEqual({
+      [`${key('a')}>${key('b')}`]: true,
+      [`${key('c')}>${key('b')}`]: true,
+    });
+  });
+
+  it("approves them in a folder's first build, beside the moves the user's own config already approved", () => {
+    const s = held();
+    rmSync(s.state);
+    const mine = { [`${key('me')}>${key('a')}`]: true };
+    writeFileSync(
+      path.join(s.root, '.claude.json'),
+      JSON.stringify({
+        hasCompletedOnboarding: true,
+        oauthAccount: signedIn('me'),
+        approvedAccountMoves: mine,
+      }),
+    );
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+
+    expect(s.read().oauthAccount).toEqual(signedIn('b'));
+    expect(s.read().approvedAccountMoves).toEqual({
+      ...mine,
+      [`${key('a')}>${key('b')}`]: true,
+      [`${key('c')}>${key('b')}`]: true,
+    });
+  });
+
+  it('keeps the moves already approved, by Claude or an earlier move, beside the new ones', () => {
+    const s = held();
+    const earlier = { 'login:x:y>login:z:w': true };
+    writeFileSync(s.state, JSON.stringify({ ...s.read(), approvedAccountMoves: earlier }));
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+    moveFolderLogin(s.dir, s.dirOf('c'), s.ctx, recordingStore([]));
+
+    const approved = s.read().approvedAccountMoves as Record<string, boolean>;
+    expect(approved['login:x:y>login:z:w']).toBe(true);
+    expect(approved[`${key('a')}>${key('b')}`]).toBe(true);
+    expect(approved[`${key('a')}>${key('c')}`]).toBe(true);
+    expect(approved[`${key('b')}>${key('c')}`]).toBe(true);
+    expect(
+      Object.keys(approved).filter((move) => move.split('>')[0] === move.split('>')[1]),
+    ).toEqual([]);
+  });
+
+  it('leaves to Claude a move from a login ccx does not hold, such as one signed in by hand', () => {
+    const s = held();
+    writeFileSync(s.state, JSON.stringify({ ...s.read(), oauthAccount: signedIn('byhand') }));
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+
+    const moves = Object.keys(s.read().approvedAccountMoves as object);
+    expect(moves.some((move) => move.includes('byhand') || move.includes('me'))).toBe(false);
+  });
+
+  it('approves nothing into an account whose login it cannot name, and no move from one', () => {
+    const s = held({
+      noorg: { accountUuid: 'acct-noorg' },
+      noacct: { organizationUuid: 'org-noacct' },
+    });
+
+    moveFolderLogin(s.dir, s.dirOf('noorg'), s.ctx, recordingStore([]));
+    moveFolderLogin(s.dir, s.dirOf('noacct'), s.ctx, recordingStore([]));
+    expect(s.read()).not.toHaveProperty('approvedAccountMoves');
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+    expect(s.read().approvedAccountMoves).toEqual({
+      [`${key('a')}>${key('b')}`]: true,
+      [`${key('c')}>${key('b')}`]: true,
+    });
+  });
+
+  it('still moves the folder, approving nothing, when the accounts ccx holds cannot be read', () => {
+    const s = held();
+    writeFileSync(path.join(s.root, '.claude-auto-switch', 'accounts.json'), '{ not json');
+
+    moveFolderLogin(s.dir, s.dirOf('b'), s.ctx, recordingStore([]));
+
+    expect(s.read().oauthAccount).toEqual(signedIn('b'));
+    expect(s.read()).not.toHaveProperty('approvedAccountMoves');
+  });
 });
 
 const login = (token: string, mcpOAuth?: unknown): string =>
