@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { addCommand } from './add.js';
@@ -7,6 +7,7 @@ import { addAccount, listAccounts, getAccount } from '../accounts/registry.js';
 import { loadConfig } from '../config/config.js';
 import { previousCredentialPath } from '../accounts/credential-vault.js';
 import { readUsageSnapshot, writeUsageSnapshot } from '../usage/usage-store.js';
+import { rememberChecks } from '../health/login-checks.js';
 import type { CliContext } from '../context.js';
 
 /**
@@ -62,6 +63,16 @@ describe('addCommand', () => {
     );
     expect(await addCommand(c, 'fresh')).toBe(0);
     expect(readUsageSnapshot(c.ctx).accounts['fresh']).toBeUndefined();
+  });
+
+  it('starts a new account with no login check, whatever an older ccx left when it removed one', async () => {
+    const c = fakeLoginContext([], null);
+    const home = c.ctx.env?.CLAUDE_AUTO_SWITCH_HOME ?? '';
+    const left = ['fresh', 'other'].map((name) => ({ name, dir: path.join(home, 'profiles', name) }));
+    rememberChecks(left.map((a) => ({ name: a.name, checkedAt: 1, loggedIn: true })), left, c.ctx);
+    expect(await addCommand(c, 'fresh', { login: false })).toBe(0);
+    const file = JSON.parse(readFileSync(path.join(home, 'login-checks.json'), 'utf8')) as { checks: object };
+    expect(Object.keys(file.checks)).toEqual(['other']);
   });
 
   it('tags the account as it registers it, and registers nothing for a bad tag', async () => {

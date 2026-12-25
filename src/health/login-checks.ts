@@ -27,8 +27,10 @@ import { probe, type ProbeableAccount, type ProberDeps, type ProbeResult } from 
  * the same account in the same folder, never when its login file has changed,
  * appeared or gone since (a sign-in, a renewal, a sign-out), and never when it
  * failed to read. A login with no file to watch (one kept in the macOS
- * Keychain) is bounded by the age alone, so an account removed or added takes
- * the check under its name with it (forgetCheck). Each account in the state says when its check was made, so a reader
+ * Keychain) is bounded by the age alone, so removing, adding or renaming an
+ * account, or signing it in, forgets the check under its name (forgetCheck).
+ * And a check still running as its account was purged and added again was made
+ * of a folder that is gone, which the new one at its path is told from. Each account in the state says when its check was made, so a reader
  * always knows how old what it is reading is.
  *
  * What the check found is not the whole answer either way: a login the token
@@ -48,6 +50,8 @@ const CheckSchema = z
     plan: z.string().optional(),
     /** Whether the folder held a login file as the check began. */
     loginFile: z.boolean().optional(),
+    /** Which folder it was as the check began (folderId), since a path can be given to another. */
+    folder: z.string().optional(),
   })
   .passthrough();
 const ChecksSchema = z.object({ checks: z.record(z.string(), CheckSchema) }).passthrough();
@@ -72,14 +76,14 @@ function readChecks(c: PathCtx): Checks {
  * check of each. An account no longer registered is forgotten. A check that
  * could not be read is not remembered: it says nothing about the login. Best
  * effort; owner-only, since a check names the account's email, as the account
- * registry does. `loginFiles` says, by account, whether its folder held a
- * login file as its check began, which is what tells one gone since.
+ * registry does. `began` says, by account, what its folder was as its check
+ * began, which is what tells a login file or a folder gone since.
  */
 export function rememberChecks(
   results: readonly ProbeResult[],
   accounts: readonly ProbeableAccount[],
   c: PathCtx,
-  loginFiles: ReadonlyMap<string, boolean> = new Map(),
+  began: ReadonlyMap<string, { loginFile: boolean; folder: string }> = new Map(),
 ): void {
   try {
     const known = readChecks(c).checks;
@@ -89,7 +93,6 @@ export function rememberChecks(
     for (const account of accounts) {
       const result = results.find((r) => r.name === account.name);
       if (result && result.error === undefined) {
-        const loginFile = loginFiles.get(account.name);
         checks[account.name] = {
           dir: account.dir,
           checkedAt: result.checkedAt,
@@ -97,7 +100,7 @@ export function rememberChecks(
           ...(result.email !== undefined ? { email: result.email } : {}),
           ...(result.orgName !== undefined ? { orgName: result.orgName } : {}),
           ...(result.plan !== undefined ? { plan: result.plan } : {}),
-          ...(loginFile !== undefined ? { loginFile } : {}),
+          ...began.get(account.name),
         };
       }
     }
@@ -109,10 +112,10 @@ export function rememberChecks(
 
 /**
  * Drop the check remembered under an account name, when that name stops
- * meaning the login it was made of: the account was removed, or a new one was
- * added under a name an old one left behind (as forgetUsage does for usage).
- * An account added again takes the same folder, and one whose login is in the
- * macOS Keychain has no file there to show that the login went.
+ * meaning the login it was made of: the account was removed, renamed or signed
+ * in again, or a new one was added under a name an old one left behind. An
+ * account added again takes the same path, and one whose login is in the macOS
+ * Keychain has no file there to show that the login went.
  */
 export function forgetCheck(name: string, c: PathCtx = {}): void {
   try {
@@ -134,6 +137,20 @@ function loginChangedAt(dir: string): number | null {
   }
 }
 
+/**
+ * Which folder is at `dir`, whatever has been at that path before; empty when
+ * none is. Its creation time as well as its file id, because Linux gives the
+ * id of a folder just deleted to the next one made.
+ */
+function folderId(dir: string): string {
+  try {
+    const { ino, birthtimeNs } = statSync(dir, { bigint: true });
+    return `${ino}:${birthtimeNs}`;
+  } catch {
+    return '';
+  }
+}
+
 /** The remembered check for `account`, when it can still stand for one made now. */
 function usableCheck(
   account: ProbeableAccount,
@@ -148,6 +165,7 @@ function usableCheck(
   if (changed !== null && changed > check.checkedAt) return null;
   // Appeared or gone since: a sign-out deletes the file, which leaves no time to compare.
   if (check.loginFile !== undefined && check.loginFile !== (changed !== null)) return null;
+  if (check.folder !== undefined && check.folder !== folderId(account.dir)) return null;
   return {
     name: account.name,
     checkedAt: check.checkedAt,
@@ -181,10 +199,12 @@ export async function probeAllRemembered(
     }
   }
   const toAsk = accounts.filter((a) => !reused.has(a.name));
-  // Looked at before asking, so a login that goes while its check runs is seen to have gone.
-  const loginFiles = new Map(toAsk.map((a) => [a.name, loginChangedAt(a.dir) !== null] as const));
+  // Looked at before asking, so what goes while its check runs is seen to have gone.
+  const began = new Map(
+    toAsk.map((a) => [a.name, { loginFile: loginChangedAt(a.dir) !== null, folder: folderId(a.dir) }] as const),
+  );
   const asked = await Promise.all(toAsk.map((a) => probe(a, deps)));
-  if (asked.length > 0) rememberChecks(asked, accounts, c, loginFiles);
+  if (asked.length > 0) rememberChecks(asked, accounts, c, began);
   return accounts.map(
     (a) => reused.get(a.name) ?? (asked.find((r) => r.name === a.name) as ProbeResult),
   );

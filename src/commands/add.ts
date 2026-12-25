@@ -43,8 +43,8 @@ export async function addCommand(
   secureMkdir(dir);
   addAccount({ name, dir, ...(options.email ? { email: options.email } : {}), tags }, context.ctx);
   // The name is new to the registry, so anything stored under it is an old
-  // account's, left by a version that kept usage after a removal, or by a
-  // rename, which leaves the login check under the old name.
+  // account's, left by a version that kept usage, or that knew of no
+  // remembered login checks, when it removed that account.
   forgetUsage(name, context.ctx);
   forgetCheck(name, context.ctx);
   context.out(`registered "${name}" -> ${dir}`);

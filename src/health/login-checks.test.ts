@@ -203,6 +203,31 @@ describe('remembered login checks', () => {
     expect(second?.checkedAt).toBeGreaterThan(first?.checkedAt ?? Infinity);
   });
 
+  it('asks again about a folder that was deleted and made again while its check was running', async () => {
+    const { home, c, accounts } = setup(['a']);
+    // As a purge and an add under the same name do, for a login that has no file to tell by.
+    const stub = path.join(home, 'purged-under.mjs');
+    writeFileSync(
+      stub,
+      [
+        "import { mkdirSync, rmSync } from 'node:fs';",
+        'const dir = process.env.CLAUDE_CONFIG_DIR;',
+        'rmSync(dir, { recursive: true, force: true });',
+        'mkdirSync(dir);',
+        'console.log(JSON.stringify({ loggedIn: true }));',
+      ].join('\n'),
+      'utf8',
+    );
+    const purged = { bin: process.execPath, prefixArgs: [stub] };
+    const [first] = await probeAllRemembered(accounts, { claude: purged }, c);
+    expect(first?.loggedIn).toBe(true);
+    const [second] = await probeAllRemembered(accounts, { claude }, c, 600_000);
+    expect(second?.loggedIn).toBe(false);
+    // And a check of the folder that is there now is used.
+    const [third] = await probeAllRemembered(accounts, { claude }, c, 600_000);
+    expect(third?.checkedAt).toBe(second?.checkedAt);
+  });
+
   it('stamps a check with when it began, so a login written while it ran is newer', async () => {
     const { accounts } = setup(['a']);
     const times = [NOW, NOW + 5_000];

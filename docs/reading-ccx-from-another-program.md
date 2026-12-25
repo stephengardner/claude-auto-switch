@@ -208,7 +208,8 @@ state`, `ccx list`, `ccx status` and an open `ccx dashboard` (every 20 seconds)
 remember the checks they make. A check is used only for the same account in the
 same folder, and never once its login file has changed, appeared or gone since;
 a login kept in the macOS Keychain has no file, so only the age bounds its
-check. Removing an account forgets its check, and adding one starts without any.
+check. Removing, adding or renaming an account, or signing it in with `ccx
+login`, forgets the check under its name.
 `loginCheckedAt` on each account says when its check was made, so you always
 know how old what you are reading is; `--cached-logins 0` asks again.
 `loggedIn` and a reported `email` go by that same check; `claimedEmail` is read

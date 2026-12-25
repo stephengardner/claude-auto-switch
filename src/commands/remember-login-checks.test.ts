@@ -7,6 +7,7 @@ import { statusCommand } from './status.js';
 import { listCommand } from './list.js';
 import { dashboardCommand } from './dashboard.js';
 import { addCommand } from './add.js';
+import { loginCommand } from './login.js';
 import { removeCommand } from './remove.js';
 import { renameAccount } from '../accounts/rename.js';
 import { loadConfig } from '../config/config.js';
@@ -74,11 +75,19 @@ function setup() {
   return { context, said, remembered, dirOf };
 }
 
-async function cheapState(context: CliContext): Promise<StatePayload> {
+async function stateOf(context: CliContext, cachedLogins?: string): Promise<StatePayload> {
   const lines: string[] = [];
   const reading = { ...context, out: (m: string) => lines.push(m) };
-  expect(await dashboardCommand(reading, { json: true, cachedLogins: '600' })).toBe(0);
+  const options = { json: true, ...(cachedLogins !== undefined ? { cachedLogins } : {}) };
+  expect(await dashboardCommand(reading, options)).toBe(0);
   return JSON.parse(lines.join('\n')) as StatePayload;
+}
+
+const cheapState = (context: CliContext): Promise<StatePayload> => stateOf(context, '600');
+
+/** What `claude auth status` answers in this folder from now on. */
+function answers(dir: string, authStatus: { loggedIn: boolean; email?: string }): void {
+  writeFileSync(path.join(dir, 'fake-scenario.json'), JSON.stringify({ authStatus }), 'utf8');
 }
 
 describe('the login checks other commands make', () => {
@@ -128,5 +137,47 @@ describe('the login checks other commands make', () => {
     const state = await cheapState(context);
     expect(state.accounts.find((a) => a.name === 'a')?.loggedIn).toBe(false);
     expect(state.accounts.find((a) => a.name === 'c')?.loggedIn).toBe(true);
+  });
+
+  it('do not follow the names of two accounts that are swapped', async () => {
+    const { context, dirOf, remembered } = setup();
+    answers(dirOf('a'), { loggedIn: true, email: 'first@example.com' });
+    answers(dirOf('b'), { loggedIn: false });
+    const before = await stateOf(context);
+    expect(before.accounts.map((a) => [a.name, a.email])).toEqual([
+      ['a', 'first@example.com'],
+      ['b', undefined],
+    ]);
+    for (const [from, to] of [['a', 'x'], ['b', 'a'], ['x', 'b']] as const) {
+      expect(renameAccount(from, to, context.config, context.ctx).folderMoved).toBe(true);
+    }
+    expect(remembered()).toEqual({});
+
+    const standing = (state: StatePayload) =>
+      state.accounts.map(({ loginCheckedAt: _, ...account }) => account);
+    const cheap = await cheapState(context);
+    expect(cheap.accounts.find((a) => a.name === 'b')?.email).toBe('first@example.com');
+    expect(standing(cheap)).toEqual(standing(await stateOf(context)));
+  });
+
+  it('go when the account is signed in again, whether that sign-in is kept or refused', async () => {
+    const { context, dirOf, remembered } = setup();
+    answers(dirOf('a'), { loggedIn: false });
+    const signIn = (owner: string) =>
+      loginCommand({ ...context, json: false, out: () => {}, lookupOwner: async () => owner }, 'a', {}, {
+        headless: false,
+        login: async (account) => {
+          answers(account.dir, { loggedIn: true, email: owner });
+          return { account: account.name, ok: true, detail: 'signed in (test)' };
+        },
+      });
+    expect((await stateOf(context)).accounts[0]?.loggedIn).toBe(false);
+    expect(await signIn('owner@example.com')).toBe(0);
+    expect(Object.keys(remembered())).toEqual(['b']);
+    expect((await cheapState(context)).accounts[0]?.loggedIn).toBe(true);
+
+    // Refused: recorded as the owner by now, so another address is turned away.
+    expect(await signIn('stranger@example.com')).toBe(1);
+    expect(Object.keys(remembered())).toEqual(['b']);
   });
 });
