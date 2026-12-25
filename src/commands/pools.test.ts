@@ -73,6 +73,21 @@ describe('ccx pools', () => {
     });
   });
 
+  it('lines the accounts up, the row of those in none included, whatever the length of a pool name', () => {
+    const { ctx, context, said } = setup(false);
+    updateAccount('b', { pool: 'bots' }, ctx);
+    expect(poolsCommand(context)).toBe(0);
+    expect(said()).toBe('bots    b\n(none)  a');
+    updateAccount('b', { pool: 'overnight' }, ctx);
+    expect(poolsCommand(context)).toBe(0);
+    expect(said()).toBe('overnight  b\n(none)     a');
+    // With every account in a pool there is no such row to make room for.
+    updateAccount('a', { pool: 'pat' }, ctx);
+    updateAccount('b', { pool: 'bots' }, ctx);
+    expect(poolsCommand(context)).toBe(0);
+    expect(said()).toBe('bots  b\npat   a');
+  });
+
   it('says so when no account is in a pool', () => {
     const { context, said } = setup(false);
     expect(poolsCommand(context)).toBe(0);

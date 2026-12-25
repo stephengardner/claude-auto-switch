@@ -4,7 +4,7 @@ import { getActive, setActive } from '../state/active.js';
 import { requestMoves, type SwitchMode } from '../state/switch-request.js';
 import { forgetUsage, lastReadAt, refreshUsage, readUsageSnapshot, type UsageSnapshot } from '../usage/usage-store.js';
 import { type ProbeResult } from '../health/prober.js';
-import { parseCachedLogins, probeAllRemembered } from '../health/login-checks.js';
+import { forgetCheck, parseCachedLogins, probeAllRemembered } from '../health/login-checks.js';
 import { loadLedger } from '../ledger/ledger.js';
 import { signInFailureNotice } from '../dashboard/sign-in-failure.js';
 import { renderDashboard, type AccountStanding, type DashboardAccount, type SettingsPanel } from '../dashboard/render.js';
@@ -229,6 +229,8 @@ export async function dashboardCommand(
             refreshMs: 0,
             version: ccxVersion(),
             rotation: rotationValues(context.config.rotation),
+            // A session outlives its account's removal, so the last one gone can leave some running.
+            sessions: numberSessions(liveLeases(context.ctx)),
           }),
           null,
           2,
@@ -596,6 +598,7 @@ export async function dashboardCommand(
         addAccount({ name: text, dir }, context.ctx);
         // As `ccx add` does: anything stored under a new name is an old account's.
         forgetUsage(text, context.ctx);
+        forgetCheck(text, context.ctx);
         rereadUsage();
         pushEvent(`added ${text}`);
         // The browser sign-in is deliberately not run from in here: it wants the

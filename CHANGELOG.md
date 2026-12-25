@@ -26,7 +26,9 @@ semantic versioning.
   most of what a read costs. `ccx state`, `ccx list`, `ccx status` and an open
   dashboard (every 20 seconds) remember the checks they make; a check is used
   only for the same account in the same folder, and never once its login file
-  has changed (a login kept in the macOS Keychain is bounded by the age alone).
+  has changed, appeared or gone (a login kept in the macOS Keychain is bounded
+  by the age alone), and removing or adding an account forgets the one under its
+  name.
   Each account says when its check was made (`loginCheckedAt`).
 - **Pools.** `ccx pool <account> <pool>` puts an account in the one group it
   is drawn from, `ccx unpool` takes it out, and `ccx pools` lists them. Kept on

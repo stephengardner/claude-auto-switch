@@ -65,11 +65,14 @@ export function poolsCommand(context: CliContext): number {
     context.out('no account is in a pool yet (ccx pool <account> <pool>)');
     return 0;
   }
-  const width = Math.max(...index.map((p) => p.pool.length));
+  // The row of accounts in no pool is one of the rows the names line up over.
+  const none = '(none)';
+  const labels = [...index.map((p) => p.pool), ...(outside.length > 0 ? [none] : [])];
+  const width = Math.max(...labels.map((l) => l.length));
   for (const p of index) {
     const names = p.accounts.map((n) => (enabled.get(n) === true ? n : `${n} (disabled)`));
     context.out(`${p.pool.padEnd(width)}  ${names.join(', ')}`);
   }
-  if (outside.length > 0) context.out(`${'(none)'.padEnd(width)}  ${outside.join(', ')}`);
+  if (outside.length > 0) context.out(`${none.padEnd(width)}  ${outside.join(', ')}`);
   return 0;
 }

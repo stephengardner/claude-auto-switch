@@ -4,13 +4,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseCachedLogins, probeAllRemembered, rememberChecks } from './login-checks.js';
+import { forgetCheck, parseCachedLogins, probeAllRemembered, rememberChecks } from './login-checks.js';
 import { probe } from './prober.js';
 
 const fakeClaude = fileURLToPath(
@@ -93,6 +94,43 @@ describe('remembered login checks', () => {
       [moved?.name, true, NOW],
       [signedIn?.name, true, NOW],
     ]);
+  });
+
+  it('never uses a check whose login file has gone or appeared since, and uses one that never had a file', async () => {
+    const { c, accounts } = setup(['signed-out', 'restored', 'no-file']);
+    const [out, restored] = accounts.map((a) => path.join(a.dir, '.credentials.json'));
+    const old = new Date(NOW - 60_000);
+    const writeOld = (file: string) => {
+      writeFileSync(file, '{}', 'utf8');
+      utimesSync(file, old, old);
+    };
+    writeOld(out!);
+    await probeAllRemembered(accounts, { claude, now: () => NOW }, c);
+    // Signed out: the file is gone, which leaves no time to compare. And one put
+    // back from a copy keeps its old time, so its time does not say it is new.
+    rmSync(out!);
+    writeOld(restored!);
+    const later = NOW + 1_000;
+    const results = await probeAllRemembered(accounts, { claude, now: () => later }, c, 60_000);
+    expect(results.map((r) => [r.name, r.checkedAt])).toEqual([
+      ['signed-out', later],
+      ['restored', later],
+      ['no-file', NOW],
+    ]);
+  });
+
+  it('forgets the check under a name when told to, and keeps the others', () => {
+    const { home, c, accounts, remembered, writeChecks } = setup(['a', 'b']);
+    writeChecks({
+      a: remembered(accounts[0]?.dir ?? '', NOW),
+      b: remembered(accounts[1]?.dir ?? '', NOW),
+    });
+    forgetCheck('a', c);
+    forgetCheck('nobody', c);
+    const file = JSON.parse(readFileSync(path.join(home, 'login-checks.json'), 'utf8')) as {
+      checks: Record<string, unknown>;
+    };
+    expect(Object.keys(file.checks)).toEqual(['b']);
   });
 
   it('never uses a check from the future, as a clock set back would leave', async () => {

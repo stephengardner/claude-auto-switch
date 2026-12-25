@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { dashboardCommand } from './dashboard.js';
 import { loadConfig } from '../config/config.js';
 import { takeLease } from '../session/lease.js';
+import { removeCommand } from './remove.js';
 import { readingKey } from '../usage/usage-store.js';
 import type { CliContext } from '../context.js';
 import type { StatePayload } from '../dashboard/state-payload.js';
@@ -87,7 +88,7 @@ function setup(
     expect(await dashboardCommand(context, { json: true, cachedLogins })).toBe(1);
     return JSON.parse(lines.join('\n'));
   };
-  return { home, dirs, ctx, read, refused };
+  return { home, dirs, ctx, context, read, refused };
 }
 
 describe('a cheap `ccx state`', () => {
@@ -313,5 +314,17 @@ describe('`ccx state` says what the dashboard works out', () => {
     expect(state.whenOut).toBeNull();
     expect(state.settings?.accountOrder).toBe('smart');
     expect(state.active).toBeNull();
+  });
+
+  it('still lists a session running on the last account once that account is removed', async () => {
+    const { dirs, ctx, context, read } = setup([{ name: 'work', login: false }]);
+    takeLease('work', dirs.get('work') ?? '', ctx, { cwd: '/w/api' });
+    const before = (await read()).sessions;
+    expect(before.map((s) => [s.pid, s.account])).toEqual([[process.pid, 'work']]);
+    expect(removeCommand(context, 'work')).toBe(0);
+    const state = await read();
+    expect(state.schemaVersion).toBe(1);
+    expect(state.accounts).toEqual([]);
+    expect(state.sessions).toEqual(before);
   });
 });

@@ -24,10 +24,11 @@ import { probe, type ProbeableAccount, type ProberDeps, type ProbeResult } from 
  * `ccx rotate` and `ccx doctor` ask afresh and leave no record), and
  * `ccx state --cached-logins <seconds>` uses a remembered check no older than
  * that instead of asking again. A check is used only for
- * the same account in the same folder, never when its login file has changed
- * since (a sign-in, a renewal), and never when it failed to read. A login with
- * no file to watch (one kept in the macOS Keychain) is bounded by the age
- * alone. Each account in the state says when its check was made, so a reader
+ * the same account in the same folder, never when its login file has changed,
+ * appeared or gone since (a sign-in, a renewal, a sign-out), and never when it
+ * failed to read. A login with no file to watch (one kept in the macOS
+ * Keychain) is bounded by the age alone, so an account removed or added takes
+ * the check under its name with it (forgetCheck). Each account in the state says when its check was made, so a reader
  * always knows how old what it is reading is.
  *
  * What the check found is not the whole answer either way: a login the token
@@ -45,6 +46,8 @@ const CheckSchema = z
     email: z.string().optional(),
     orgName: z.string().optional(),
     plan: z.string().optional(),
+    /** Whether the folder held a login file as the check began. */
+    loginFile: z.boolean().optional(),
   })
   .passthrough();
 const ChecksSchema = z.object({ checks: z.record(z.string(), CheckSchema) }).passthrough();
@@ -69,12 +72,14 @@ function readChecks(c: PathCtx): Checks {
  * check of each. An account no longer registered is forgotten. A check that
  * could not be read is not remembered: it says nothing about the login. Best
  * effort; owner-only, since a check names the account's email, as the account
- * registry does.
+ * registry does. `loginFiles` says, by account, whether its folder held a
+ * login file as its check began, which is what tells one gone since.
  */
 export function rememberChecks(
   results: readonly ProbeResult[],
   accounts: readonly ProbeableAccount[],
   c: PathCtx,
+  loginFiles: ReadonlyMap<string, boolean> = new Map(),
 ): void {
   try {
     const known = readChecks(c).checks;
@@ -84,6 +89,7 @@ export function rememberChecks(
     for (const account of accounts) {
       const result = results.find((r) => r.name === account.name);
       if (result && result.error === undefined) {
+        const loginFile = loginFiles.get(account.name);
         checks[account.name] = {
           dir: account.dir,
           checkedAt: result.checkedAt,
@@ -91,12 +97,31 @@ export function rememberChecks(
           ...(result.email !== undefined ? { email: result.email } : {}),
           ...(result.orgName !== undefined ? { orgName: result.orgName } : {}),
           ...(result.plan !== undefined ? { plan: result.plan } : {}),
+          ...(loginFile !== undefined ? { loginFile } : {}),
         };
       }
     }
     writeSecretFile(checksPath(c), `${JSON.stringify({ checks }, null, 2)}\n`);
   } catch {
     /* a check not remembered is only asked again */
+  }
+}
+
+/**
+ * Drop the check remembered under an account name, when that name stops
+ * meaning the login it was made of: the account was removed, or a new one was
+ * added under a name an old one left behind (as forgetUsage does for usage).
+ * An account added again takes the same folder, and one whose login is in the
+ * macOS Keychain has no file there to show that the login went.
+ */
+export function forgetCheck(name: string, c: PathCtx = {}): void {
+  try {
+    const { checks } = readChecks(c);
+    if (!checks[name]) return;
+    delete checks[name];
+    writeSecretFile(checksPath(c), `${JSON.stringify({ checks }, null, 2)}\n`);
+  } catch {
+    /* best effort, as remembering is */
   }
 }
 
@@ -121,6 +146,8 @@ function usableCheck(
   if (age < 0 || age > maxAgeMs) return null;
   const changed = loginChangedAt(account.dir);
   if (changed !== null && changed > check.checkedAt) return null;
+  // Appeared or gone since: a sign-out deletes the file, which leaves no time to compare.
+  if (check.loginFile !== undefined && check.loginFile !== (changed !== null)) return null;
   return {
     name: account.name,
     checkedAt: check.checkedAt,
@@ -153,10 +180,11 @@ export async function probeAllRemembered(
       if (check) reused.set(account.name, check);
     }
   }
-  const asked = await Promise.all(
-    accounts.filter((a) => !reused.has(a.name)).map((a) => probe(a, deps)),
-  );
-  if (asked.length > 0) rememberChecks(asked, accounts, c);
+  const toAsk = accounts.filter((a) => !reused.has(a.name));
+  // Looked at before asking, so a login that goes while its check runs is seen to have gone.
+  const loginFiles = new Map(toAsk.map((a) => [a.name, loginChangedAt(a.dir) !== null] as const));
+  const asked = await Promise.all(toAsk.map((a) => probe(a, deps)));
+  if (asked.length > 0) rememberChecks(asked, accounts, c, loginFiles);
   return accounts.map(
     (a) => reused.get(a.name) ?? (asked.find((r) => r.name === a.name) as ProbeResult),
   );

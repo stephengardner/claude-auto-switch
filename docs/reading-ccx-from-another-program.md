@@ -195,7 +195,9 @@ about how many 5-hour windows its week holds.
   with another model, which `nextUp` says and this does not.
 - `settings` are the rotation settings in force: `accountOrder`,
   `modelPreference`, `modelStrategy`, `preferSameModel`, `holdBackAtPercent`
-  and `proactivePercent`, each null when that behaviour is off.
+  and `proactivePercent`. Only the two percentages can be null, when that
+  behaviour is off; `preferSameModel` is then `false`, and the rest always have
+  a value.
 
 ### A cheap read
 
@@ -204,11 +206,13 @@ Most of what one `ccx state` costs is checking every account's login, a run of
 check at most that many seconds old instead, where one is remembered: `ccx
 state`, `ccx list`, `ccx status` and an open `ccx dashboard` (every 20 seconds)
 remember the checks they make. A check is used only for the same account in the
-same folder, and never once its login file has changed since; a login kept in
-the macOS Keychain has no file, so only the age bounds its check.
+same folder, and never once its login file has changed, appeared or gone since;
+a login kept in the macOS Keychain has no file, so only the age bounds its
+check. Removing an account forgets its check, and adding one starts without any.
 `loginCheckedAt` on each account says when its check was made, so you always
 know how old what you are reading is; `--cached-logins 0` asks again.
-`loggedIn`, `email` and `claimedEmail` go by that same check.
+`loggedIn` and a reported `email` go by that same check; `claimedEmail` is read
+from the profile on every read, so `loginCheckedAt` does not date it.
 Usage still refreshes on its own schedule either way.
 
 ### An account with no 5-hour limit
