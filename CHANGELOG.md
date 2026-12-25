@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
-## [2.6.33]
+## [2.6.35]
 
 ### Added
 
@@ -18,8 +18,9 @@ semantic versioning.
   `sessions` (each running session's pid, account, folder and config folder),
   `whenOut` (where a session on the active account goes once that account
   cannot be used: the account, never the active one, the model, whether the
-  model changes) and `settings` (the rotation settings in force). All values, never the screen's words; `schemaVersion` stays 1, since
-  nothing was renamed or removed.
+  model changes) and `settings` (the rotation settings in force). All values,
+  never the screen's words; `schemaVersion` stays 1, since nothing was renamed
+  or removed.
 - **A cheap `ccx state`.** `--cached-logins <seconds>` uses a login check at
   most that old instead of asking Claude about every account again, which is
   most of what a read costs. `ccx state`, `ccx list`, `ccx status` and an open
@@ -52,14 +53,65 @@ semantic versioning.
   moved aside whole as `credential-log.jsonl.1`, replacing the one before, so
   what is read is always there and each file holds about 256 KB, a few lines
   more when several processes write as it moves (524,447 bytes together at most
-  over 20,000 appends, measured). Moved, never
-  copied, so a line another ccx was writing as it moved lands in one file or
-  the other. The first move after an upgrade takes the old file whole, and the
-  next one, 256 KB of events later, replaces it.
+  over 20,000 appends, measured). Moved, never copied, so a line another ccx was
+  writing as it moved lands in one file or the other. The first move after an
+  upgrade takes the old file whole, and the next one, 256 KB of events later,
+  replaces it.
 - **The cost `ccx state` is documented at.** "Polling every couple of seconds is
   fine" did not survive a measurement (48.75 s for one read of 17 accounts);
   docs/reading-ccx-from-another-program.md says what a read costs, and how to
   make it cheap.
+
+## [2.6.34]
+
+### Fixed
+
+- **A session ccx moves to another account carries on by itself again.** Claude
+  Code 2.1.349 and later stops, at the first message after its login changes,
+  on "This session belongs to another account" (Exit, Change login, Copy, or
+  Continue and don't ask again), and nothing answers it in a session ccx
+  carries on unattended, so every move after a limit sat there until someone
+  came back. Each move now records Claude's own "Continue, and don't ask
+  again" answer in the session's folder before Claude reads it, for moves into
+  the account it moves to from every other account ccx holds. The session
+  keeps its id, so ccx goes on following it. A login ccx does not hold (one
+  signed in by hand with `/login`, or your own when it is not registered) is
+  still left to Claude's question, which warns that the conversation goes to
+  that account's organization. Answers already there are kept, and none of
+  this reaches your own `~/.claude.json`.
+- **A `~/.claude.json` that holds no object no longer breaks a session's
+  first start.** A file holding `null`, a list or a number was read as the
+  user's config and threw; it now counts as none, as a missing or unreadable
+  file already did.
+
+## [2.6.33]
+
+### Added
+
+- **`ccx state` says who a signed-out account claims to be, as a claim.** A
+  signed-out account with no address recorded (added without `--email`, and
+  never signed in through a ccx that confirmed its owner) had no `email`, even
+  when its profile said who it was. It now carries `claimedEmail`: what the
+  profile's own `.claude.json` says it is signed in as. It is unchecked, and
+  `ccx login` does not check a sign-in against it, so it is never proof of
+  which account will approve one. It is given only when there is no `email`,
+  and left out when any account reports or is recorded as that address, or
+  another account without an `email` claims it too, since a refused sign-in
+  leaves the profile claiming the address it was refused for. `email` keeps
+  its meaning: the address `claude auth status` reports, else the one
+  recorded for it. Reading never writes the record.
+
+### Fixed
+
+- **`ccx list` and `ccx status` name an account as `ccx state` does.** They gave
+  only the address `claude auth status` reported, so a signed-out account had
+  none even when one was recorded for it. They now give the reported address,
+  else the recorded one, so `ccx list --json` and `ccx status --json` give a
+  signed-out account its recorded `email` (an addition; no schema bump).
+- **A sign-in refused for being another account says "recorded as".** The
+  address it names is the one ccx recorded, from `ccx add --email` or from an
+  earlier sign-in whose owner the API confirmed; "registered as" said the
+  first even when it was the second.
 
 ## [2.6.32]
 

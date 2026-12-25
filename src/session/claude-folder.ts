@@ -12,6 +12,7 @@ import {
   writeCredentialSteps,
 } from '../accounts/credential-storage.js';
 import { holdsNoLogin, mergeMcpLogins } from '../accounts/mcp-logins.js';
+import { listAccounts } from '../accounts/registry.js';
 import type { KeychainIo } from '../accounts/keychain-view.js';
 import { CREDENTIALS_LOCK_DIR, lockDirHeld, lockDirSteps } from '../claude/locks.js';
 import { runBlocking, type Steps } from '../util/steps.js';
@@ -145,6 +146,9 @@ export function restoreFolderIdentity(dir: string, before: Record<string, unknow
  *   account identity.
  * - Later swaps: only re-stamp the identity, PRESERVING everything the user has
  *   answered in this folder (so prompts do not reappear).
+ * Either way, Claude's question about a session moving between accounts is
+ * answered for moves into this account from the others ccx holds (see
+ * APPROVED_MOVES).
  * Throws when the file cannot be written, so a move rolls back rather than
  * leave the new login beside the last account's identity.
  */
@@ -161,7 +165,68 @@ export function applyAccountIdentity(dir: string, accountDir: string, ctx: PathC
   for (const key of IDENTITY_KEYS) {
     if (!(key in identity)) delete next[key];
   }
+  const into = loginKey(identity.oauthAccount);
+  const approved = into ? approveMovesInto(into, heldLogins(ctx), next[APPROVED_MOVES]) : null;
+  if (approved) next[APPROVED_MOVES] = approved;
   writeSecretFile(sessionPath, JSON.stringify(next));
+}
+
+/**
+ * Claude asks, at the next message after its login changes, whether a session
+ * started as one account may go on as another ("This session belongs to
+ * another account"), and nobody is there to answer in a session ccx carries
+ * on by itself. Its "Continue, and don't ask again for A → B" is kept here,
+ * keyed `login:<accountUuid>:<organizationUuid>` for each side, joined by `>`.
+ * Moving a session between the accounts it holds is what ccx is for, so it
+ * gives that answer ahead of each move, into the account it stamps from every
+ * other account it holds. A login it does not hold (one signed in by hand with
+ * /login, or the user's own when it is not registered) is left to Claude's
+ * question, which warns that the history goes to the other account's
+ * organization.
+ */
+const APPROVED_MOVES = 'approvedAccountMoves';
+
+function loginKey(oauthAccount: unknown): string | null {
+  if (typeof oauthAccount !== 'object' || oauthAccount === null) return null;
+  const { accountUuid, organizationUuid } = oauthAccount as Record<string, unknown>;
+  if (typeof accountUuid !== 'string' || !accountUuid) return null;
+  if (typeof organizationUuid !== 'string' || !organizationUuid) return null;
+  return `login:${accountUuid}:${organizationUuid}`;
+}
+
+/** Who each account ccx holds is signed in as, by its own profile; none when the registry cannot be read. */
+function heldLogins(ctx: PathCtx): unknown[] {
+  let accounts: { dir: string }[] = [];
+  try {
+    accounts = listAccounts(ctx);
+  } catch {
+    // A registry that cannot be read approves no moves, and never stops this one.
+  }
+  return accounts.map(
+    (account) => readJsonSafe(path.join(account.dir, '.claude.json'))?.oauthAccount,
+  );
+}
+
+/** `current` with every move from `from` into `into` approved, or null when it adds none. */
+function approveMovesInto(
+  into: string,
+  from: unknown[],
+  current: unknown,
+): Record<string, unknown> | null {
+  const approved: Record<string, unknown> =
+    typeof current === 'object' && current !== null && !Array.isArray(current)
+      ? { ...(current as Record<string, unknown>) }
+      : {};
+  let added = false;
+  for (const account of from) {
+    const key = loginKey(account);
+    if (!key || key === into) continue;
+    const move = `${key}>${into}`;
+    if (approved[move] === true) continue;
+    approved[move] = true;
+    added = true;
+  }
+  return added ? approved : null;
 }
 
 function firstBuild(identity: Record<string, unknown>, ctx: PathCtx): Record<string, unknown> {

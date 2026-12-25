@@ -180,7 +180,7 @@ export function readCredentialEvents(limit = 50, c: PathCtx = {}): CredentialEve
           at: parsed.at,
           account: parsed.account,
           kind: parsed.kind,
-          // Recorded since 2.6.33; worked out from what was written before that.
+          // Recorded since 2.6.35; worked out from what was written before that.
           reason: storedReason(parsed.reason) ?? legacyReason(parsed.kind, parsed.detail),
           ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
         });
@@ -222,7 +222,7 @@ function foldRepeats(events: CredentialEvent[]): CredentialEvent[] {
 }
 
 /**
- * Keep the file bounded. Until 2.6.33 every event since the first was kept,
+ * Keep the file bounded. Until 2.6.35 every event since the first was kept,
  * while every reader only ever read the last MAX_BYTES: one machine's file had
  * 43,504 lines, 4.2 MB over 85 days. Past ROTATE_BYTES the live file is moved
  * aside whole, replacing the archive before it, so what a reader reads is

@@ -113,6 +113,28 @@ a window reading 100% while rotation refused to use that same account.
 - `blockedBy` is everything blocking it, when you want to explain the wait
   rather than just state it.
 
+### Email
+
+`email` is the address `claude auth status` reports in the account's folder
+while it is signed in, else the one recorded for it (given to
+`ccx add --email`, or the owner the API confirmed at a sign-in through ccx).
+The reported one is the identity the folder's config records, which is not
+proof of whose its stored login is; `ccx doctor` asks the API that, and
+reports a profile whose login belongs to someone else. Only the recorded
+address is checked at a sign-in: `ccx login` refuses a sign-in that comes back
+as a different one.
+
+`claimedEmail` is UNCHECKED. It is what the profile's own `.claude.json` says
+it is signed in as, and nothing has verified it: `ccx login` does not check a
+sign-in against it, so it is never proof of which account will approve one.
+Show it as unconfirmed, never as the account. It is present only when there is
+no `email`, and left out when any account reports or is recorded as the same
+address, or another account without an `email` claims it too (compared without
+case), since a refused sign-in leaves the profile claiming the address it was
+refused for. With neither, nothing is known.
+
+Reading `ccx state` never writes the account record.
+
 ### Tags
 
 Every account carries `tags`, a list of the labels given it with `ccx tag`
@@ -186,6 +208,7 @@ same folder, and never once its login file has changed since; a login kept in
 the macOS Keychain has no file, so only the age bounds its check.
 `loginCheckedAt` on each account says when its check was made, so you always
 know how old what you are reading is; `--cached-logins 0` asks again.
+`loggedIn`, `email` and `claimedEmail` go by that same check.
 Usage still refreshes on its own schedule either way.
 
 ### An account with no 5-hour limit
@@ -247,7 +270,7 @@ is `capacity`, `asked`, `proactive`, `follows-active`, `session-start`,
 `continued` or `unknown`; `from` and `to` are account names or null. A move
 made early, by `ccx auto` or by a session itself, says `proactive` at each step;
 one asked for by a person says `asked`. The same move several times in a row is
-one, with `count`. A record from before 2.6.33 that wrote only words for a move
+one, with `count`. A record from before 2.6.35 that wrote only words for a move
 is not among them. With `--logins`, only `credentialEvents` is given.
 
 `ccx state` is the one to build a UI on. The others answer narrower questions.

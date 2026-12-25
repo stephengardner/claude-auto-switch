@@ -263,7 +263,7 @@ describe('`ccx state` says what the dashboard works out', () => {
       fiveHourReset: now + HOUR,
       sevenDayReset: now + 50 * HOUR,
     };
-    // As 2.6.32 leaves an entry: its own reading's numbers, beside the time and key of an earlier one.
+    // As 2.6.32 to 2.6.34 leave an entry: its own reading's numbers, beside the time and key of an earlier one.
     writeFileSync(
       path.join(home, 'usage-snapshot.json'),
       JSON.stringify({

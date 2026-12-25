@@ -140,7 +140,7 @@ describe('the moves in the event log, as values', () => {
 
   it('carries when, how many times in a row, and which ccx wrote it', () => {
     expect(
-      toSwitchEvent(record('cap-relief', { from: 'a', to: 'b' }, { at: 7, count: 3, v: '2.6.33' })),
+      toSwitchEvent(record('cap-relief', { from: 'a', to: 'b' }, { at: 7, count: 3, v: '2.6.35' })),
     ).toEqual({
       at: 7,
       kind: 'moved',
@@ -148,7 +148,7 @@ describe('the moves in the event log, as values', () => {
       to: 'b',
       reason: 'capacity',
       count: 3,
-      v: '2.6.33',
+      v: '2.6.35',
     });
   });
 

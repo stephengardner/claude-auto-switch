@@ -61,8 +61,8 @@ const EntrySchema = z.object({
    */
   readAt: z.number().optional(),
   /**
-   * The numbers `readAt` belongs to (readingKey). 2.6.32 keeps both as fields
-   * it does not know while writing numbers of its own beside them, so a time
+   * The numbers `readAt` belongs to (readingKey). 2.6.32 to 2.6.34 keep both as fields
+   * they do not know while writing numbers of their own beside them, so a time
    * whose numbers no longer match is one nobody can vouch for, and reads as
    * unknown rather than as the time of numbers it never saw.
    */

@@ -8,7 +8,7 @@ import { readEventRecords, type EventDetail, type EventRecord } from './log.js';
  * Only a record's `kind` and `data` are read, never its `msg`, which is a
  * sentence for a person and may be reworded at any release. So a move written
  * without them is not one of these, rather than a guess at its words: before
- * 2.6.33 a move made on request, a session start and a requested switch were
+ * 2.6.35 a move made on request, a session start and a requested switch were
  * written as words alone, and an account running out did not name the account.
  * Moves made when an account ran out, failed and waiting moves, and the
  * editor's moves were already written with their accounts, so those reach
@@ -127,7 +127,7 @@ function recordedReason(value: unknown): SwitchReason {
 
 /**
  * The reason a failed or waiting move records, or, for one written before it
- * recorded any (2.6.32 and older), `asked`: only a move asked for could fail
+ * recorded any (2.6.34 and older), `asked`: only a move asked for could fail
  * or wait then.
  */
 function moveReason(value: unknown): SwitchReason {
