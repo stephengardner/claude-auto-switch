@@ -6,6 +6,7 @@ import { RegistryError } from '../util/errors.js';
 import { getActive, setActive } from '../state/active.js';
 import { updateLedger } from '../ledger/ledger.js';
 import { readUsageSnapshot, writeUsageSnapshot } from '../usage/usage-store.js';
+import { forgetCheck } from '../health/login-checks.js';
 import { assertProfileName } from '../util/names.js';
 import { leaseFor } from '../session/lease.js';
 import { profilesDir } from '../config/paths.js';
@@ -126,6 +127,12 @@ export function renameAccount(
     delete usage.accounts[from];
     writeUsageSnapshot(usage, c);
   }
+
+  // Neither name means the login its remembered check was made of any more. Two
+  // accounts swapped through a third name end in each other's folders, where
+  // each check would otherwise pass for the other account's.
+  forgetCheck(from, c);
+  forgetCheck(target, c);
 
   // The pages published as it, and the setting that publishes new ones as it.
   // Best effort, like the rest after the registry: the account is renamed by now.

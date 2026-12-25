@@ -7,6 +7,7 @@ import {
   keepForRollback,
   forgetRollback,
 } from '../accounts/credential-vault.js';
+import { forgetCheck } from '../health/login-checks.js';
 import type { CliContext } from '../context.js';
 
 /**
@@ -44,6 +45,20 @@ export async function settleNewLogin(
   context: CliContext,
   account: { name: string; dir: string },
   options: SettleOptions = {},
+): Promise<SettleResult> {
+  try {
+    return await acceptOrRefuse(context, account, options);
+  } finally {
+    // Kept, put back or cleared, the login is not the one last checked. A file
+    // shows that by its time; one in the macOS Keychain shows nothing.
+    forgetCheck(account.name, context.ctx);
+  }
+}
+
+async function acceptOrRefuse(
+  context: CliContext,
+  account: { name: string; dir: string },
+  options: SettleOptions,
 ): Promise<SettleResult> {
   const accounts = listAccounts(context.ctx);
 

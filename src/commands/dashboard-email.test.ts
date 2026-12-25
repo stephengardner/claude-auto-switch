@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dashboardCommand } from './dashboard.js';
 import { loginCommand, type LoginCommandDeps } from './login.js';
+import { statusCommand } from './status.js';
 import { loadConfig } from '../config/config.js';
 import { verifyAccountIdentities } from '../accounts/identity-check.js';
 import type { CliContext } from '../context.js';
@@ -144,10 +145,16 @@ function setup(fixtures: Fixture[]): {
 
 type StateAccount = StatePayload['accounts'][number];
 
-async function state(context: CliContext): Promise<Map<string, StateAccount>> {
+async function state(
+  context: CliContext,
+  cachedLogins?: string,
+): Promise<Map<string, StateAccount>> {
   const lines: string[] = [];
   expect(
-    await dashboardCommand({ ...context, out: (m: string) => lines.push(m) }, { json: true }),
+    await dashboardCommand(
+      { ...context, out: (m: string) => lines.push(m) },
+      { json: true, ...(cachedLogins !== undefined ? { cachedLogins } : {}) },
+    ),
   ).toBe(0);
   const payload = JSON.parse(lines.join('\n')) as StatePayload;
   return new Map(payload.accounts.map((a) => [a.name, a]));
@@ -271,6 +278,51 @@ describe('the address `ccx state` gives each account', () => {
         return [f.name, 'logged-out', a?.email ?? a?.claimedEmail];
       }),
     );
+  });
+});
+
+describe('the address a cheap `ccx state` gives, from remembered login checks', () => {
+  const fixtures: Fixture[] = [
+    { name: 'work', live: 'work@example.com', claims: 'work@example.com' },
+    { name: 'kept', recorded: 'kept@example.com', claims: 'other@example.com' },
+    { name: 'out', claims: 'out@example.com' },
+    { name: 'twin', claims: 'WORK@example.com' },
+  ];
+
+  it('is the same as a full read gives: a remembered address still bars another profile claiming it', async () => {
+    const { context, dirs } = setup(fixtures);
+    const full = await state(context);
+    // Asked again, every account would now be signed out, so `work` would lose
+    // its address and its twin's claim to it would stand.
+    for (const dir of dirs.values()) signIn(dir, undefined);
+    const cheap = await state(context, '600');
+    expect([...cheap].map(([name, a]) => [name, a.loginCheckedAt, addressOf(a)])).toEqual(
+      [...full].map(([name, a]) => [name, a.loginCheckedAt, addressOf(a)]),
+    );
+    expect(addressOf(cheap.get('work')).email).toBe('work@example.com');
+    expect(addressOf(cheap.get('out')).claimedEmail).toBe('out@example.com');
+    expect(addressOf(cheap.get('twin'))).toEqual({ email: undefined, claimedEmail: undefined });
+  });
+
+  it('comes from what each check reported: a recorded or claimed address is never remembered as reported', async () => {
+    const { context, home } = setup(fixtures);
+    const reported = [
+      ['work', 'work@example.com'],
+      ['kept', undefined],
+      ['out', undefined],
+      ['twin', undefined],
+    ];
+    const remembered = () => {
+      const { checks } = JSON.parse(readFileSync(path.join(home, 'login-checks.json'), 'utf8')) as {
+        checks: Record<string, { email?: string }>;
+      };
+      return Object.entries(checks).map(([name, check]) => [name, check.email]);
+    };
+    // After each, since the second read writes every check again.
+    expect(await statusCommand(context)).toBe(0);
+    expect(remembered()).toEqual(reported);
+    await state(context);
+    expect(remembered()).toEqual(reported);
   });
 });
 
