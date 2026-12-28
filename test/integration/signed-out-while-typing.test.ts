@@ -34,6 +34,8 @@ function refusedAtTheKeyboard(
   verdict: SignedOutVerdict = { kind: 'move', finished: true },
   /** Set when the session turns out, at the move, to hold a login that works after all. */
   onMove: { keepsDraft?: true } = {},
+  /** The refusal waits this long to be judged; `onWait` is called once it does. */
+  wait: { ms: number; onWait: (press: (text: string) => void) => void } | null = null,
 ): {
   log: () => Entry[];
   events: CarryOnEvent[];
@@ -64,12 +66,27 @@ function refusedAtTheKeyboard(
     lastKeyAt = Date.now();
     keys.press(text);
   };
+  let waits = false;
   const outcome = runPtySession({
     claude: { bin: process.execPath, prefixArgs: [fakeClaude] },
     args: ['--session-id', ID],
     configDir: dir,
     input: keys.input,
     onConversation: () => {},
+    ...(wait
+      ? {
+          limitGate: {
+            held: () => false,
+            ignores: () => false,
+            loginWait: () => {
+              if (waits) return 0;
+              waits = true;
+              wait.onWait(press);
+              return wait.ms;
+            },
+          },
+        }
+      : {}),
     verifySignedOut: () => {
       onAsked(press);
       return Promise.resolve(verdict);
@@ -133,6 +150,24 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a login refused with somebod
     });
     expect((await claude.outcome).kind).toBe('ok');
     expect(claude.moves).toEqual([]);
+  });
+
+  it('leaves what they wrote while a refusal waited to be judged where it is, as when it is judged at once', { timeout: 60_000 }, async () => {
+    let asked = false;
+    const claude = refusedAtTheKeyboard(() => (asked = true), undefined, {}, {
+      ms: 1_500,
+      onWait: (press) => setTimeout(() => press('half a thought'), 200),
+    });
+    try {
+      const ended = (events: CarryOnEvent[]): boolean => carryOnEnded(events) || events.some((e) => e.kind === 'relaunch');
+      await waitFor('the end of the prompt', () => claude.events, ended);
+      expect(asked).toBe(true);
+      expect(claude.events).toEqual([expect.objectContaining({ kind: 'done', outcome: 'attended' })]);
+      expect(prompts(claude.log())).toEqual([]);
+    } finally {
+      claude.end();
+    }
+    expect((await claude.outcome).kind).toBe('ok');
   });
 
   for (const found of ['by the check', 'at the move'] as const) {

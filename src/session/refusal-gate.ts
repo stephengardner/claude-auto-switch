@@ -48,8 +48,9 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
       if (promptAt !== null && promptAt - (promptedSince ??= promptAt) >= UNANSWERED_MS) gate.unanswered?.();
       if (answeredAt !== null || news.refusals.length > 0 || news.signedOut) promptedSince = null;
 
-      if (waiting && Math.max(promptAt ?? 0, answeredAt ?? 0) > waiting.at) waiting = null;
       if (news.signedOut) waiting = { text: news.signedOut.text, at: news.signedOut.at ?? Date.now(), until: 0 };
+      // One read can bring the refusal and what came after it.
+      if (waiting && Math.max(promptAt ?? 0, answeredAt ?? 0) > waiting.at) waiting = null;
       let signedOut: LoginRefusal | null = null;
       if (waiting && Date.now() >= waiting.until && (waiting.until === 0 || !gate.promptDue?.())) {
         const wait = gate.loginWait?.(waiting.at);

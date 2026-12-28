@@ -1,6 +1,9 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { gateRefusals, type RefusalGate } from './refusal-gate.js';
-import type { RecordNews, Refusal, RefusalFollower } from './transcript.js';
+import { createRefusalFollower, type RecordNews, type Refusal, type RefusalFollower } from './transcript.js';
 
 const refusal = (at: number | null): Refusal => ({
   error: 'rate_limit',
@@ -123,6 +126,37 @@ describe('holding refused turns back', () => {
     expect(look()).toBeNull();
     due = false;
     expect(look()).toEqual(out(10_000));
+  });
+
+  it('takes a refused login read together with a later prompt or answer for settled, and one after both for news', () => {
+    const { look } = withLogin(() => 0);
+    expect(look({ signedOut: out(5), promptAt: 6 })).toBeNull();
+    expect(look({ signedOut: out(5), answeredAt: 6 })).toBeNull();
+    expect(look({ signedOut: out(5), promptAt: 6, answeredAt: 7 })).toBeNull();
+    // Nor does it come up at a later look.
+    expect(look()).toBeNull();
+    expect(look({ signedOut: out(8), promptAt: 6, answeredAt: 7 })).toEqual(out(8));
+  });
+
+  it('judges a refused login once, though the record is written anew, shorter, with the answer after it', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cas-refusal-gate-'));
+    const file = path.join(dir, 'projects', 'p', 'talk.jsonl');
+    mkdirSync(path.dirname(file), { recursive: true });
+    const entry = (second: number, message: Record<string, unknown>, more: Record<string, unknown> = {}): string =>
+      `${JSON.stringify({ type: 'assistant', isSidechain: false, timestamp: new Date(second * 1_000).toISOString(), message: { role: 'assistant', ...message }, ...more })}\n`;
+    const said = (text: string) => [{ type: 'text', text }];
+    const refused = entry(
+      10,
+      { model: '<synthetic>', content: said('Please run /login') },
+      { isApiErrorMessage: true, error: 'authentication_failed', apiErrorStatus: 401 },
+    );
+    const answer = entry(20, { model: 'claude-opus-5-5', content: said('done') });
+    const gated = gateRefusals(createRefusalFollower(dir, true), { held: () => false, ignores: () => false, loginWait: () => 0 });
+
+    writeFileSync(file, entry(5, { model: 'claude-opus-5-5', content: said('a long answer '.repeat(50)) }) + refused);
+    expect(gated.poll('talk').signedOut?.at).toBe(10_000);
+    writeFileSync(file, refused + answer);
+    expect(gated.poll('talk')).toMatchObject({ readable: true, answeredAt: 20_000, signedOut: null });
   });
 
   it('tells of an answer before a refusal read with it, and of half an hour of prompts with neither', () => {

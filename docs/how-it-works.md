@@ -217,8 +217,10 @@ logins nothing could be learned about at most once for each other account it
 has. After that, or with no other account to go to, it stays where it is, is not
 told to carry on, and the event log says so once. A login the token endpoint
 refused is always moved off, if need be onto an account nothing could be learned
-about; with no login left that may work, the run ends and names the accounts to
-sign in to.
+about. With no account left to start on, the run ends and names those it found
+to need signing in. An account the session was relaunched off because nothing
+could be learned about its login is left out for two minutes: a run that ends
+within them does not name it, though it may still work.
 
 Whether a turn was answered is read from Claude's record of the conversation: an
 answer to the main thread that names the model it came from. It counts when it is
@@ -231,8 +233,9 @@ Nor is a session moved for old news. A refused turn counts by the time Claude
 recorded it. One from before this Claude was started is passed over. One from
 before the session's login was last renewed or replaced, or from the 35 seconds
 after that, which Claude may need to read the new login, waits until they are
-over. Then Anthropic is asked about the login the session holds, unless a prompt
-or an answer came after the refusal. The event log has a line for each.
+over. Then Anthropic is asked about the login the session holds. The event log
+has a line for each. A refusal that a prompt or an answer came after is not
+judged, whenever it is read: what became of that turn says more.
 
 Several rules keep this from costing a login. Sessions on one account are
 refused together, and a refresh token works once, so the login they share is

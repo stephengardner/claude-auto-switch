@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../../src/commands/run.js';
 import { hasWorkingLogin } from '../../src/accounts/account-login.js';
@@ -39,10 +39,15 @@ const switched = (context: CliContext, to: string): number =>
 const askToMoveTo = (context: CliContext, name: string, reason?: 'proactive'): void =>
   writeSwitchRequest(name, Date.now(), 'seamless', context.ctx, process.pid, reason);
 
-/** Write an entry into the session's record of its conversation, as Claude does. */
-const write = (context: CliContext, entry: Record<string, unknown>, minutesAgo: number): void => {
+/** The session's record of its conversation. */
+const recordOf = (context: CliContext): string => {
   const projects = path.join(sessionDirFor(process.pid, context.ctx), 'projects', 'fake-project');
-  const record = path.join(projects, readdirSync(projects).find((f) => f.endsWith('.jsonl'))!);
+  return path.join(projects, readdirSync(projects).find((f) => f.endsWith('.jsonl'))!);
+};
+
+/** Write an entry into it, as Claude does. */
+const write = (context: CliContext, entry: Record<string, unknown>, minutesAgo: number): void => {
+  const record = recordOf(context);
   const timestamp = new Date(Date.now() - minutesAgo * 60_000).toISOString();
   appendFileSync(record, `${JSON.stringify({ ...entry, isSidechain: false, timestamp })}\n`);
 };
@@ -89,8 +94,15 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
       },
     };
   };
-  const answers = (s: { log: () => Entry[] }, count: number): Promise<unknown> =>
-    waitFor(`answer ${count}`, s.log, (log) => answered(log).length >= count, 30_000);
+  /**
+   * The `count`th answer, in the record: the fake's log has a prompt once it is
+   * taken, and a turn refused before its answer is written is one it settles.
+   */
+  const answers = async (s: { log: () => Entry[]; context: CliContext }, count: number): Promise<void> => {
+    await waitFor(`answer ${count}`, s.log, (log) => answered(log).length >= count, 30_000);
+    const last = (): string => readFileSync(recordOf(s.context), 'utf8').trimEnd().split('\n').at(-1)!;
+    await waitFor(`answer ${count} in the record`, last, (line) => line.includes('"carrying on"'));
+  };
 
   it('goes back to an account that was refused once and has served the session since', { timeout: 90_000 }, async () => {
     const server = loginServer();

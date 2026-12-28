@@ -522,7 +522,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
         options.onCarryOn?.({ kind: 'refused' });
       }
       checkingLogin = true;
-      const refusedAt = Date.now();
+      const refusedAt = at ?? Date.now();
       pendingLoginCheck = options
         .verifySignedOut(text, at)
         .catch((): SignedOutVerdict => ({ kind: 'left' }))
