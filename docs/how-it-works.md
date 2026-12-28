@@ -182,8 +182,9 @@ saved, since what is stored is the login it retired, and the next look at that
 account saves it, if it is newer than what is stored: the next renewal check,
 a usage refresh, a running session (every 5 seconds for its own folder and
 account, and as it ends), and `ccx doctor --fix`, which does this before it
-puts back a login cut short. A
-renewal of a login other profiles shared is carried to them then, and into the
+puts back a login cut short. A session that moves off the account saves it
+first, so it goes home with that account's login and never lands in the next
+one's place. A renewal of a login other profiles shared is carried to them then, and into the
 editor's folder when that holds the login it retired. Nothing that copies or
 hands back a folder's files takes the kept file for a login, and `ccx doctor`
 names an account with one waiting.
@@ -194,13 +195,17 @@ rather than trusting the expiry. A token the usage endpoint turns away is
 renewed at once (never one a session or your editor may be using), and when the
 token endpoint refuses that, the account leaves rotation. A login saved with no
 refresh token cannot be renewed at all, so it leaves rotation the same way once
-its access token has expired or been turned away. A session start asks
+its access token has expired or been turned away. When only Claude has said so,
+its usage is read again a few minutes later, and an answer brings the account
+back. A session start asks
 first. A "Please run /login" inside a running session is decided within one
 check of a few seconds: the account's newer stored login is carried in when
 there is one, and otherwise the login Claude was refused with is renewed,
 straight at the token endpoint when Claude said the token expired, since the
 usage endpoint is often rate limited. When that works, Claude reads its login
 again and the carry-on prompt is typed, so the session carries on where it is.
+The prompt is left out when the main thread has been answered since the refusal,
+a subagent's for one, and not refused again after that.
 When the token endpoint refuses it, the account leaves rotation and the session
 moves in place to another account, as for a limit (below). When nothing can be
 learned in time, the session moves all the same, the account stays in rotation,

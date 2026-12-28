@@ -510,7 +510,8 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
      * A turn refused because the login no longer works, decided by one check
      * (see SignedOutVerdict): the session carries on where it is, told to by
      * the prompt, or is moved off the account as a limit moves it. One check
-     * at a time, and none while a limit or a move owns the session. `last`:
+     * at a time, and none while a limit or a move owns the session; that the
+     * main thread was refused meanwhile, the watch says (answeredAt). `last`:
      * read after the child exited, the last chance there is, so the quiet
      * period does not apply.
      */

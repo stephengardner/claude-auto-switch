@@ -67,8 +67,8 @@ const timeOf = (e: Entry): number | null => {
   return Number.isFinite(at) ? at : null;
 };
 const later = (a: number | null, b: number | null): number | null => (a === null || (b !== null && b > a) ? b : a);
-/** The later of two refused logins; one that does not say when counts as just now. */
-const laterRefusal = (a: LoginRefusal | null, b: LoginRefusal | null): LoginRefusal | null =>
+/** The later of two refused logins, in whatever order they were read; one that does not say when counts as just now. */
+export const laterRefusal = (a: LoginRefusal | null, b: LoginRefusal | null): LoginRefusal | null =>
   a && (!b || (a.at ?? Infinity) > (b.at ?? Infinity)) ? a : b;
 /** What Claude showed for it. */
 const textOf = (e: Entry): string =>
@@ -321,6 +321,8 @@ export interface RecordNews {
   promptAt: number | null;
   /** The same for the newest answer to the main thread (answerIn). */
   answeredAt: number | null;
+  /** The same for its newest refused turn, for a login or for room. */
+  refusedAt: number | null;
   /**
    * Whether any subagent's record grew since the last look, or could not be
    * read. A subagent that is writing is running, whatever else can or cannot
@@ -366,6 +368,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
     refusals: [],
     promptAt: null,
     answeredAt: null,
+    refusedAt: null,
     subagentsWrote: false,
     signedOut: null,
   });
@@ -406,6 +409,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
       const refusals: Refusal[] = [];
       let promptAt: number | null = null;
       let answeredAt: number | null = null;
+      let refusedAt: number | null = null;
       let subagentsWrote = false;
       let signedOut: LoginRefusal | null = null;
       for (const line of lines) {
@@ -413,7 +417,9 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           const entry = parsed(line);
           const refusal = refusalIn(entry);
           if (refusal) refusals.push(refusal);
-          signedOut = laterRefusal(signedOut, signedOutIn(entry));
+          const forLogin = signedOutIn(entry);
+          signedOut = laterRefusal(signedOut, forLogin);
+          if ((refusal || forLogin) && entryOf(entry).isSidechain !== true) refusedAt = later(refusedAt, timeOf(entryOf(entry)));
         } else if (line.includes('"kind":"human"')) {
           promptAt = later(promptAt, promptAtIn(parsed(line)));
         } else if (line.includes('"type":"assistant"')) {
@@ -440,7 +446,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           signedOut = laterRefusal(signedOut, signedOutIn(entry));
         }
       }
-      return { readable: true, refusals, promptAt, answeredAt, subagentsWrote, signedOut };
+      return { readable: true, refusals, promptAt, answeredAt, refusedAt, subagentsWrote, signedOut };
     },
   };
 }

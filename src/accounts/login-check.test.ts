@@ -154,9 +154,10 @@ describe('a login Claude was just refused with', () => {
   });
 
   it('is not called finished for want of a refresh token when the refusal may be about the login before it', async () => {
-    for (const late of [true, false]) {
+    // An empty one is none.
+    for (const [late, none] of [[true, {}], [false, {}], [true, { refreshToken: '' }], [false, { refreshToken: '' }]] as const) {
       const login = dir();
-      writeFileSync(credentialPath(login), JSON.stringify({ claudeAiOauth: { accessToken: login } }));
+      writeFileSync(credentialPath(login), JSON.stringify({ claudeAiOauth: { accessToken: login, ...none } }));
       const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: path.join(login, 'home') } };
       const check = await askAboutLogin(login, { ctx, probe: read(rateLimited), refused: { expired: false, late } });
       expect(check.state).toBe(late ? 'unknown' : 'finished');

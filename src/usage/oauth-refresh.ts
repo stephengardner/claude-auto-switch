@@ -11,6 +11,7 @@ import {
   credentialPath,
   isUsableCredentialSteps,
   previousCredentialPath,
+  refreshTokenOf,
 } from '../accounts/credential-vault.js';
 import { keychainBlocking, keychainOnTimers, type KeychainIo } from '../accounts/keychain-view.js';
 import {
@@ -52,6 +53,9 @@ import type { PathCtx } from '../config/paths.js';
  * rejection that means "this login is finished" is reported as needs-login
  * rather than mutating anything.
  */
+
+/** A login nothing can renew: whatever is said of it, the token endpoint was not asked. */
+export const NO_REFRESH_TOKEN = 'no refresh token stored';
 
 const TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
@@ -354,16 +358,17 @@ function* assessSteps(
 
   const expiresAt = typeof oauth.expiresAt === 'number' ? oauth.expiresAt : 0;
   const turnedAway = rejected !== undefined && !!oauth.accessToken && sha256Fingerprint(oauth.accessToken) === rejected;
-  if (!oauth.refreshToken) {
+  const refreshToken = refreshTokenOf(oauth);
+  if (refreshToken === null) {
     // Nothing can renew it, so once its access token is gone, has expired by
     // its own stored time, or was just turned away, it is as finished as a
     // refused grant, and written down the same way, which is what takes it out
     // of rotation. While that token still works it is left to work.
     const lapsed = !oauth.accessToken || turnedAway || (expiresAt > 0 && expiresAt <= now());
     if (!lapsed) {
-      return { renew: false, outcome: { status: 'needs-login', detail: 'no refresh token stored', unproven: true } };
+      return { renew: false, outcome: { status: 'needs-login', detail: NO_REFRESH_TOKEN, unproven: true } };
     }
-    const detail = `no refresh token stored, and its access token ${
+    const detail = `${NO_REFRESH_TOKEN}, and its access token ${
       turnedAway ? 'was turned away' : oauth.accessToken ? 'has expired' : 'is empty'
     }`;
     rememberRefused(identity, detail);
@@ -373,7 +378,7 @@ function* assessSteps(
   if (expiresAt > now() + EXPIRY_BUFFER_MS && oauth.accessToken && !turnedAway) {
     return { renew: false, outcome: { status: 'not-needed' } };
   }
-  return { renew: true, raw, auth: oauth, refreshToken: oauth.refreshToken, identity };
+  return { renew: true, raw, auth: oauth, refreshToken, identity };
 }
 
 /** Renew a login found due for renewal: under its lock, having read it again there. */

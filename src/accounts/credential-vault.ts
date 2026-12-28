@@ -53,10 +53,15 @@ export function* holdSameLoginSteps(a: string, b: string, io: KeychainIo): Steps
   return tokens !== null && tokens === (yield* judgedSteps(credentialPath(b), io, loginTokens, null));
 }
 
+/** The refresh token of a login, or null when it has none: an empty one renews nothing either. */
+export function refreshTokenOf(oauth: { refreshToken?: unknown } | undefined): string | null {
+  return typeof oauth?.refreshToken === 'string' && oauth.refreshToken !== '' ? oauth.refreshToken : null;
+}
+
 function loginTokens(text: string): string | null {
   try {
-    const { accessToken, refreshToken } = (JSON.parse(text) as { claudeAiOauth: Record<string, unknown> }).claudeAiOauth;
-    return accessToken ? JSON.stringify([accessToken, refreshToken]) : null;
+    const oauth = (JSON.parse(text) as { claudeAiOauth: Record<string, unknown> }).claudeAiOauth;
+    return oauth.accessToken ? JSON.stringify([oauth.accessToken, refreshTokenOf(oauth)]) : null;
   } catch {
     return null;
   }
@@ -79,7 +84,7 @@ export function loginTextFingerprint(text: string): string | null {
     const parsed = JSON.parse(text) as {
       claudeAiOauth?: { refreshToken?: string; accessToken?: string };
     };
-    const material = parsed.claudeAiOauth?.refreshToken ?? parsed.claudeAiOauth?.accessToken;
+    const material = refreshTokenOf(parsed.claudeAiOauth) ?? parsed.claudeAiOauth?.accessToken;
     if (typeof material !== 'string' || material.length === 0) return null;
     return sha256Fingerprint(material);
   } catch {

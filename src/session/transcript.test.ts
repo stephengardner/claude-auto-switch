@@ -90,6 +90,7 @@ describe('following a conversation record', () => {
       refusals: [],
       promptAt: null,
       answeredAt: null,
+      refusedAt: null,
       subagentsWrote: false,
       signedOut: null,
     });
@@ -160,6 +161,7 @@ describe('following a conversation record', () => {
       refusals: [],
       promptAt: null,
       answeredAt: null,
+      refusedAt: null,
       subagentsWrote: false,
       signedOut: null,
     });

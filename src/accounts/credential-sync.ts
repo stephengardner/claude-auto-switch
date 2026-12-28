@@ -290,12 +290,15 @@ export function* savingWouldLoseSteps(
   io: KeychainIo,
 ): Steps<string | null> {
   const session = yield* loginOrNull(credentialPath(sessionDir), io);
-  const { sameLineage, profileUsable, profileRefused, sessionExpiresAt, profileExpiresAt } =
-    yield* readPullEvidenceSteps(account, sessionDir, ctx, io);
+  const { profileUsable, profileRefused, sessionExpiresAt, profileExpiresAt } = yield* readPullEvidenceSteps(
+    account,
+    sessionDir,
+    ctx,
+    io,
+  );
   if (!profileUsable) return null;
   return saveWouldLoseLogin({
     sessionRefused: session !== null && loginIsKnownDead(sha256Fingerprint(session), ctx),
-    sameLineage,
     storedRefused: profileRefused === true,
     sessionExpiresAt,
     storedExpiresAt: profileExpiresAt,

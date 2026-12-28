@@ -4,6 +4,7 @@ import path from 'node:path';
 import { runCommand } from '../../src/commands/run.js';
 import { hasWorkingLogin } from '../../src/accounts/account-login.js';
 import { previousCredentialPath } from '../../src/accounts/credential-vault.js';
+import { KEPT_RENEWAL_FILE } from '../../src/accounts/kept-renewal.js';
 import { saveConfig } from '../../src/config/config.js';
 import { configHome } from '../../src/config/paths.js';
 import { readEventRecords } from '../../src/events/log.js';
@@ -12,6 +13,7 @@ import { LOGIN_IN_PLACE_PROMPT } from '../../src/session/resume-prompt.js';
 import { sessionDirFor } from '../../src/session/session-dir.js';
 import { writeSwitchRequest } from '../../src/state/switch-request.js';
 import type { CliContext } from '../../src/context.js';
+import { sha256Fingerprint } from '../../src/util/fingerprint.js';
 import {
   EXPIRED,
   eventsOf,
@@ -266,6 +268,67 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     expect(launches(s.log())).toHaveLength(1);
   });
 
+  /**
+   * A subagent's turn is refused for the login; while that is asked about, the
+   * main thread is answered, and then its next request is refused as well.
+   */
+  for (const [how, refusedToo] of [
+    ['renewed', true],
+    ['moved', true],
+    ['renewed', false],
+  ] as const) {
+    it(`${refusedToo ? 'tells the main thread to carry on' : 'types nothing into a main thread that went on'} when a subagent was refused first, with the session ${how}`, { timeout: 60_000 }, async () => {
+      // The endpoint takes long enough for all of it to be read meanwhile.
+      const server = loginServer({ renewalMs: 5_500 });
+      const s = await open(`subagent-first-${how}`, ['A', 'B'], server);
+      if (how === 'moved') server.signOut('A');
+      const refused = {
+        type: 'assistant',
+        isApiErrorMessage: true,
+        error: 'authentication_failed',
+        message: { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: EXPIRED }] },
+      };
+      const main = recordOf(s.context);
+      const subagent = path.join(path.dirname(main), path.basename(main, '.jsonl'), 'subagents', 'agent-a1.jsonl');
+      mkdirSync(path.dirname(subagent), { recursive: true });
+      writeFileSync(subagent, `${JSON.stringify({ ...refused, isSidechain: true, timestamp: new Date().toISOString() })}\n`);
+      await waitFor('the check', () => server.renewals, (sent) => sent.length === 1);
+      write(s.context, { type: 'assistant', message: { model: 'claude-opus-5-5', role: 'assistant', content: [] } }, 0);
+      await new Promise((resolve) => setTimeout(resolve, 1_300));
+      if (refusedToo) write(s.context, refused, 0);
+
+      if (refusedToo) {
+        await answers(s, 1);
+      } else {
+        const over = (): unknown[] => eventsOf(s.context, 'carry-on').filter((e) => /a turn was answered since/.test(e.msg));
+        await waitFor('the end of the prompt', over, (said) => said.length === 1);
+      }
+      expect(await s.end()).toBe(0);
+      expect(prompts(s.log()).map((p) => p.marker)).toEqual(!refusedToo ? [] : [how === 'moved' ? 'B' : 'A']);
+      expect(moves(s.context)).toEqual(how === 'moved' ? [['A', 'B']] : []);
+      expect(outcomes(s.context)).toEqual([how === 'moved' ? 'finished' : 'renewed']);
+      expect(launches(s.log())).toHaveLength(1);
+    });
+  }
+
+  it('takes an account back into rotation when a usage read accepts the login it was called finished for', { timeout: 60_000 }, async () => {
+    const server = loginServer();
+    server.rateLimit();
+    const s = await open('wrong-word', ['A', 'B'], server, {}, { loginRecheckMs: 4_000 });
+    // With no refresh token, Claude's refusal is all there is to go by.
+    const only = JSON.stringify({ account: 'A', claudeAiOauth: { accessToken: 'a-A', expiresAt: Date.now() + 8 * 3_600_000 } });
+    for (const dir of [s.dirs.A!, sessionDirFor(process.pid, s.context.ctx)]) writeFileSync(path.join(dir, '.credentials.json'), only);
+    s.refuse();
+    await answers(s, 1);
+    expect(moves(s.context)).toEqual([['A', 'B']]);
+    expect(hasWorkingLogin(s.dirs.A!, s.context.ctx)).toBe(false);
+    expect(eventsOf(s.context, 'signed-out-check')[0]?.msg).not.toMatch(/token endpoint/);
+    server.rateLimit(false);
+    await waitFor('A to count again', () => hasWorkingLogin(s.dirs.A!, s.context.ctx), Boolean);
+    expect(await s.end()).toBe(0);
+    expect(server.renewals).toEqual([]);
+  });
+
   /** B runs out of room, as Claude records it. */
   const noRoom = (context: CliContext): void => {
     const message = { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No room for now.' }] };
@@ -509,6 +572,33 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ ...login, claudeAiOauth: renewed }));
     expect(await s.end()).toBe(0);
     expect(loginIn(s.dirs.A!).claudeAiOauth).toEqual(renewed);
+  });
+
+  it('takes a renewal kept when its save failed home with its account, and never puts it in the next one', { timeout: 60_000 }, async () => {
+    const s = await open('kept-renewal', ['A', 'B'], loginServer());
+    signIn(s.dirs.B!, 'B', { hours: 2 });
+    // The session's login, renewed, with the renewal kept beside the login it retired.
+    const session = sessionDirFor(process.pid, s.context.ctx);
+    signIn(session, 'A', { login: 'A2' });
+    const login = JSON.stringify({ account: 'A', claudeAiOauth: { accessToken: 'a-A3', refreshToken: 'r-A3', expiresAt: Date.now() + 8 * 3_600_000 } });
+    writeFileSync(path.join(session, KEPT_RENEWAL_FILE), JSON.stringify({ retired: sha256Fingerprint('r-A2'), login }));
+    askToMoveTo(s.context, 'B');
+    await waitFor('the switch', () => switched(s.context, 'B'), (n) => n === 1);
+    // A session looks for a kept renewal every 5 seconds.
+    await new Promise((resolve) => setTimeout(resolve, 6_000));
+    expect(loginIn(session).claudeAiOauth.accessToken).toBe('a-B');
+    expect(await s.end()).toBe(0);
+    expect(loginIn(s.dirs.A!).claudeAiOauth.accessToken).toBe('a-A3');
+    expect(loginIn(s.dirs.B!).claudeAiOauth.accessToken).toBe('a-B');
+  });
+
+  it('leaves a login another session renewed alone, though the refresh token stayed the same', { timeout: 60_000 }, async () => {
+    const s = await open('same-refresh-older', ['A'], loginServer());
+    const login = loginIn(s.dirs.A!);
+    const newer = { ...login.claudeAiOauth, accessToken: 'a-newer', expiresAt: Date.now() + 20 * 3_600_000 };
+    writeFileSync(path.join(s.dirs.A!, '.credentials.json'), JSON.stringify({ ...login, claudeAiOauth: newer }));
+    expect(await s.end()).toBe(0);
+    expect(loginIn(s.dirs.A!).claudeAiOauth).toEqual(newer);
   });
 
   it('writes nothing over its account at the end when the account holds that very login', { timeout: 60_000 }, async () => {

@@ -116,32 +116,37 @@ export function* takeUpKeptRenewalSteps(dir: string, io: KeychainIo, lockWaitMs?
   if (lock.unusable) return { state: 'later', detail: `its lock folder could not be created (${lock.unusable})` };
   if (!lock.held) return { state: 'later', detail: 'something else is renewing this login', busy: true };
   try {
-    const kept = readKept(dir);
-    if (kept === null) return { state: 'none' };
-    const file = credentialPath(dir);
-    let stored: string | null;
-    try {
-      stored = yield* readCredentialSteps(file, io);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
-        return { state: 'later', detail: `the stored login could not be read (${thrownReason(error)})` };
-      }
-      stored = null;
-    }
-    if (!newerThanStored(kept, stored)) {
-      forgetKeptRenewal(dir);
-      return { state: 'stale' };
-    }
-    try {
-      yield* writeCredentialSteps(file, (current) => mergeMcpLogins(kept.login, current, 'folder'), io);
-    } catch (error) {
-      return { state: 'later', detail: `it could not be saved (${thrownReason(error)})` };
-    }
-    forgetKeptRenewal(dir);
-    return { state: 'saved', retired: kept.retired };
+    return yield* saveKeptRenewalSteps(dir, io);
   } finally {
     lock.release();
   }
+}
+
+/** The same, for a caller that holds the login's lock already. */
+export function* saveKeptRenewalSteps(dir: string, io: KeychainIo): Steps<TakeUp> {
+  const kept = readKept(dir);
+  if (kept === null) return { state: 'none' };
+  const file = credentialPath(dir);
+  let stored: string | null;
+  try {
+    stored = yield* readCredentialSteps(file, io);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+      return { state: 'later', detail: `the stored login could not be read (${thrownReason(error)})` };
+    }
+    stored = null;
+  }
+  if (!newerThanStored(kept, stored)) {
+    forgetKeptRenewal(dir);
+    return { state: 'stale' };
+  }
+  try {
+    yield* writeCredentialSteps(file, (current) => mergeMcpLogins(kept.login, current, 'folder'), io);
+  } catch (error) {
+    return { state: 'later', detail: `it could not be saved (${thrownReason(error)})` };
+  }
+  forgetKeptRenewal(dir);
+  return { state: 'saved', retired: kept.retired };
 }
 
 export function takeUpKeptRenewal(dir: string, lockWaitMs?: number): Promise<TakeUp> {

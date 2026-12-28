@@ -74,11 +74,24 @@ describe('when a carry-on prompt may be typed into a live session', () => {
     const c = carryOn({ refusedAt: REFUSED });
     expect(c.step(view(READY, { answeredAt: REFUSED + 1 }))).toMatchObject({ do: 'done', outcome: 'attended' });
     expect(carryOn({ refusedAt: REFUSED }).step(view(READY, { answeredAt: REFUSED - 1 }))).toEqual({ do: 'type' });
-    // Refused once more, its own first step answered before that: due again.
-    const again = carryOn({ refusedAt: REFUSED });
-    again.typed(READY);
-    again.refused(READY + 100, READY + 1);
-    expect(again.step(view(READY + 100 + T.pickupMs, { answeredAt: READY + 50, promptAt: READY + 1 }))).toEqual({ do: 'type' });
+    // Judged when it would be typed: until then the turn that went on can still be refused.
+    const going = carryOn({ refusedAt: REFUSED });
+    expect(going.step(view(MOVED + 1, { answeredAt: REFUSED + 1 }))).toEqual({ do: 'wait' });
+    expect(going.step(view(READY, { answeredAt: REFUSED + 1, status: { status: 'busy', forMs: 5_000 } }))).toEqual({ do: 'wait' });
+    expect(going.step(view(READY, { answeredAt: 0 }))).toEqual({ do: 'type' });
+    // Nor is Claude ended for a prompt that is not due.
+    const unread = view(READY, { answeredAt: REFUSED + 1, readsPastes: false });
+    expect(carryOn({ refusedAt: REFUSED }).step(unread)).toMatchObject({ do: 'done', outcome: 'attended' });
+  });
+
+  it('leaves what somebody typed after a prompt Claude never took, rather than relaunch over it', () => {
+    const over = READY + T.submitMs;
+    const c = carryOn();
+    c.typed(READY);
+    expect(c.step(view(over, { lastKeyAt: READY + 1 }))).toMatchObject({ do: 'done', outcome: 'attended' });
+    const nobody = carryOn();
+    nobody.typed(READY);
+    expect(nobody.step(view(over))).toMatchObject({ do: 'relaunch' });
   });
 
   it('types only into a program that reads a marked paste as text', () => {

@@ -24,7 +24,7 @@ function recordOf(): { follower: RefusalFollower; write: (r: Refusal) => void; l
         looks += 1;
         const refusals = waiting;
         waiting = [];
-        return { readable: true, refusals, promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null };
+        return { readable: true, refusals, promptAt: null, answeredAt: null, refusedAt: null, subagentsWrote: false, signedOut: null };
       },
     },
     write: (r) => waiting.push(r),
@@ -44,7 +44,7 @@ describe('holding refused turns back', () => {
     const gate: RefusalGate = { held: () => held, ignores: () => false };
     const gated = gateRefusals(record.follower, gate);
     record.write(refusal(1_000));
-    expect(gated.poll('id')).toEqual({ readable: false, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null });
+    expect(gated.poll('id')).toEqual({ readable: false, refusals: [], promptAt: null, answeredAt: null, refusedAt: null, subagentsWrote: false, signedOut: null });
     expect(record.looks()).toBe(0);
     held = false;
     expect(gated.poll('id').refusals).toEqual([refusal(1_000)]);
@@ -57,7 +57,7 @@ describe('holding refused turns back', () => {
     expect(gated.poll('id').readable).toBe(true);
     held = true;
     // Nor a prompt or a subagent's writing: those are read on the first look after it.
-    expect(gated.poll('id')).toEqual({ readable: true, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null });
+    expect(gated.poll('id')).toEqual({ readable: true, refusals: [], promptAt: null, answeredAt: null, refusedAt: null, subagentsWrote: false, signedOut: null });
   });
 
   it('drops the turns the gate says to pass over, and keeps the rest in order', () => {
@@ -74,7 +74,7 @@ describe('holding refused turns back', () => {
     const told: number[] = [];
     const follower: RefusalFollower = {
       poll: () => {
-        const news = { readable: true, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null, ...next };
+        const news = { readable: true, refusals: [], promptAt: null, answeredAt: null, refusedAt: null, subagentsWrote: false, signedOut: null, ...next };
         next = {};
         return news;
       },
@@ -126,6 +126,17 @@ describe('holding refused turns back', () => {
     expect(look()).toBeNull();
     due = false;
     expect(look()).toEqual(out(10_000));
+  });
+
+  it('keeps the newest refused login waiting, whichever is read last', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    // One from before 9 s says nothing about the login held now.
+    const { look } = withLogin((at) => (at < 9_000 ? null : Math.max(0, 15_000 - Date.now())));
+    expect(look({ signedOut: out(9_500) })).toBeNull();
+    // A subagent's record that could not be read before.
+    expect(look({ signedOut: out(8_000) })).toBeNull();
+    vi.setSystemTime(15_000);
+    expect(look()).toEqual(out(9_500));
   });
 
   it('takes a refused login read together with a later prompt or answer for settled, and one after both for news', () => {

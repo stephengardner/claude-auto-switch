@@ -117,9 +117,11 @@ import {
   nudgeLoginReread,
 } from '../accounts/credential-vault.js';
 import { hasLogin, hasWorkingLogin, loginWasRejected } from '../accounts/account-login.js';
+import { saveKeptRenewalSteps } from '../accounts/kept-renewal.js';
 import {
   askAboutLogin,
   isOnHold,
+  nothingToAsk,
   reportFinishedLogin,
   type LoginCheck,
   type LoginCheckDeps,
@@ -1282,6 +1284,11 @@ export async function runInteractiveHotSwap(
   let pulling = false;
   /** The last pull, settled or not: the session's end waits for it before saving its login home. */
   let lastPull: Promise<unknown> = Promise.resolve();
+  const saidKeptSaved = (account: Account): void =>
+    logEvent("saved this session's renewed login, kept when its save failed", {
+      kind: 'credential-sync',
+      data: { account: account.name, direction: 'kept-renewal' },
+    });
   const pullRenewedLogin = (account: Account): void => {
     const now = Date.now();
     if (now - lastPullCheck < 5_000) return;
@@ -1291,10 +1298,7 @@ export async function runInteractiveHotSwap(
     void takeUpRenewal(sessionDir, { ctx: context.ctx, lockWaitMs: 0 }).then((kept) => {
       if (kept.state !== 'saved') return;
       nudgeLoginReread(sessionDir, new Date(), loginStore);
-      logEvent("saved this session's renewed login, kept when its save failed", {
-        kind: 'credential-sync',
-        data: { account: account.name, direction: 'kept-renewal' },
-      });
+      saidKeptSaved(account);
     });
     // A renewal, this session's or another ccx's, still to be carried into the editor's folder.
     void retryEditorCarries(context.ctx);
@@ -1376,6 +1380,12 @@ export async function runInteractiveHotSwap(
           leaving: function* () {
             const leaving = current;
             if (!leaving || leaving.name === account.name) return;
+            // A renewal kept when its save failed goes home with this account's login. Left here, the next
+            // look would put it in the place of the login this move brings, and the session's end save it as
+            // that account's. Where it cannot be saved now, that login could not be either: tried again.
+            const kept = yield* saveKeptRenewalSteps(sessionDir, io);
+            if (kept.state === 'saved') saidKeptSaved(leaving);
+            if (kept.state === 'later' && how.underClaude) throw new LoginBusy();
             const temporary = how.temporary === true;
             // Both read only for a visit, the one case savesOnLeaving compares them.
             const sessionAt = temporary ? yield* readExpiresAtSteps(sessionCreds, io) : 0;
@@ -1977,10 +1987,13 @@ export async function runInteractiveHotSwap(
     noteRenewed(account, renewal);
     return renewal;
   };
+  const foundFinished = (detail: string): string =>
+    `${nothingToAsk(detail) ? 'nothing can renew it' : 'the token endpoint refused it'} (${detail})`;
   const recheckLoginLater = (account: Account, attempt = 0): void => {
     if (attempt === 0 && loginRechecks.has(account.name)) return;
     const waitMs = (context.loginRecheckMs ?? LOGIN_RECHECK_MS) * 2 ** attempt;
     const timer = setTimeout(() => {
+      const known = loginWasRejected(account.dir, context.ctx);
       void askLogin(account.dir, { renew: (_dir, rejected) => renewLater(account, rejected) }).then((check) => {
         const said = `asked about the "${account.name}" login again (${attempt + 1} of ${LOGIN_RECHECKS})`;
         const data = { account: account.name, outcome: check.state, attempt: attempt + 1 };
@@ -1995,16 +2008,16 @@ export async function runInteractiveHotSwap(
           }
           loginRechecks.delete(account.name);
           logEvent(
-            `${said}, and still could not tell (${check.detail}); stopped asking, so its next renewal or the ` +
-              'next session start on it decides',
+            `${said}, and still could not tell (${check.detail}); stopped asking, so ` +
+              (known ? 'it stays out of rotation' : 'its next renewal or the next session start on it decides'),
             { kind: 'signed-out-check', data },
           );
           return;
         }
         loginRechecks.delete(account.name);
         if (check.state === 'finished') {
-          reportFinishedLogin(account.name, check, context.ctx);
-          logEvent(`${said}: the token endpoint refused it (${check.detail})`, { kind: 'signed-out-check', data });
+          if (!known) reportFinishedLogin(account.name, check, context.ctx);
+          logEvent(`${said}: ${foundFinished(check.detail)}`, { kind: 'signed-out-check', data });
           return;
         }
         logEvent(`${said}: ${check.state === 'renewed' ? 'renewing it worked' : 'it works'}`, {
@@ -2102,11 +2115,11 @@ export async function runInteractiveHotSwap(
       return { kind: 'working', account: on.name, ...(handOver ? { carryOn: handOver } : {}) };
     }
     if (answer.state === 'finished') reportFinishedLogin(on.name, answer, context.ctx);
-    else recheckLoginLater(on);
+    if (answer.state === 'unknown' || nothingToAsk(answer.detail)) recheckLoginLater(on);
     const later = `asking about it again in ${Math.max(1, Math.round((context.loginRecheckMs ?? LOGIN_RECHECK_MS) / 60_000))} min`;
     const why =
       answer.state === 'finished'
-        ? `${refused}, and the token endpoint refused it too (${answer.detail})`
+        ? `${refused}, and ${foundFinished(answer.detail)}`
         : `${refused}, and ccx could not tell whether that login works, because ${answer.detail}`;
     const data = { account: on.name, outcome: answer.state, detail: answer.detail };
     // A login nothing could be learned about may well work: with no other

@@ -54,7 +54,11 @@ export interface RecordWatch {
   poll(): WatchNews;
   /** When a prompt was last typed, by Claude's clock, among everything read; 0 before any. */
   promptAt(): number;
-  /** The same for the last answer to the main thread. */
+  /**
+   * The same for the last answer to the main thread; 0 again once one of its
+   * turns was refused after it, so a refusal read while a check or a move is
+   * under way, which starts none of its own, is not lost.
+   */
   answeredAt(): number;
   /**
    * `refusal` as the check takes it, for the Claude process `claudePid`. A
@@ -70,6 +74,7 @@ export function createRecordWatch(options: RecordWatchOptions): RecordWatch {
   let conversation: string | null = null;
   let promptAt = 0;
   let answeredAt = 0;
+  let refusedAt = 0;
   if (options.resumes) {
     conversation = options.resumes;
     // The first look at a record that is there takes its end: this is that look.
@@ -89,10 +94,11 @@ export function createRecordWatch(options: RecordWatchOptions): RecordWatch {
       // came before is judged against that prompt.
       if (news.promptAt !== null) promptAt = Math.max(promptAt, news.promptAt);
       if (news.answeredAt !== null) answeredAt = Math.max(answeredAt, news.answeredAt);
+      if (news.refusedAt !== null) refusedAt = Math.max(refusedAt, news.refusedAt);
       return { ...news, refusals: news.refusals.map((refusal) => ({ ...refusal, conversation })) };
     },
     promptAt: () => promptAt,
-    answeredAt: () => answeredAt,
+    answeredAt: () => (answeredAt > refusedAt ? answeredAt : 0),
     recorded: (refusal, claudePid) => ({
       refusal,
       launchedAt: options.launchedAt,

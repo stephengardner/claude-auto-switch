@@ -173,7 +173,6 @@ describe('savesOnLeaving', () => {
 describe('saveWouldLoseLogin', () => {
   const copies = {
     sessionRefused: false,
-    sameLineage: false,
     storedRefused: false,
     sessionExpiresAt: 2_000,
     storedExpiresAt: 1_000,
@@ -185,9 +184,6 @@ describe('saveWouldLoseLogin', () => {
 
   it('never writes a copy the token endpoint refused over what the account holds', () => {
     expect(saveWouldLoseLogin({ ...copies, sessionRefused: true })).toMatch(/refused this session's copy/);
-    // Not over the same login either: it is written down as refused by the
-    // text of its file, and another text would bring the account back.
-    expect(saveWouldLoseLogin({ ...copies, sessionRefused: true, sameLineage: true })).not.toBeNull();
   });
 
   it('never writes an older copy over a login renewed or signed in elsewhere meanwhile', () => {

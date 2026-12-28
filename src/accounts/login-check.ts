@@ -1,8 +1,9 @@
 import { configHome, type PathCtx } from '../config/paths.js';
 import { appendEvent } from '../events/log.js';
-import { deadLoginReason } from '../usage/dead-login-store.js';
+import { forgetRefused } from '../usage/dead-login-memo.js';
+import { deadLoginReason, forgetDeadLogin } from '../usage/dead-login-store.js';
 import { probeUsage, readOauthToken, type LimitProbeResult } from '../usage/limit-probe.js';
-import { refreshCredentialIfExpired, type RefreshOutcome } from '../usage/oauth-refresh.js';
+import { NO_REFRESH_TOKEN, refreshCredentialIfExpired, type RefreshOutcome } from '../usage/oauth-refresh.js';
 import { sha256Fingerprint } from '../util/fingerprint.js';
 import { credentialFileFingerprint, credentialFingerprint, credentialPath } from './credential-vault.js';
 import { isOnHold } from './on-hold.js';
@@ -62,6 +63,7 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
   // Read before anything is asked: one signed in with meanwhile was not refused.
   const held = deps.refused ? readOauthToken(credentialPath(dir)) : null;
   const heldToken = held && sha256Fingerprint(held);
+  const noted = credentialFileFingerprint(dir);
   let rejected: { message: string; token: string } | null = null;
   if (!deps.refused?.expired) {
     let read: LimitProbeResult | null = null;
@@ -72,7 +74,14 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
     } catch (err) {
       unread = (err as Error).message;
     }
-    if (read && read.verdict !== 'unknown') return { state: 'works' };
+    if (read && read.verdict !== 'unknown') {
+      // Called finished on Claude's word alone, with nothing to renew it by: this says more.
+      if (noted && deps.ctx && nothingToAsk(deadLoginReason(noted, deps.ctx))) {
+        forgetRefused(noted);
+        forgetDeadLogin(noted, deps.ctx);
+      }
+      return { state: 'works' };
+    }
     if (read?.rejected) rejected = read.rejected;
     else if (!deps.refused) return { state: 'unknown', detail: unread };
   }
@@ -105,6 +114,9 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
       return { state: 'unknown', detail: renewal.detail ?? `the login could not be renewed (${renewal.status})` };
   }
 }
+
+/** Whether a login was called finished with nothing to ask the token endpoint: it has no refresh token. */
+export const nothingToAsk = (detail: string | undefined): boolean => !!detail?.startsWith(NO_REFRESH_TOKEN);
 
 /** Whether a refusal says the account is on hold (accounts/on-hold). */
 export { isOnHold } from './on-hold.js';

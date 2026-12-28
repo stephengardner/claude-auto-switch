@@ -66,8 +66,14 @@ semantic versioning.
   moved a session onto it and every new session started on it, each refused on
   every turn until somebody ran /login. Once its access token has expired or
   been turned away it now counts as signed out everywhere a refused login does,
-  and comes back by itself when a new login is saved. One whose access token
-  still works is left alone.
+  and comes back by itself when a new login is saved, or when its usage is
+  answered again a few minutes later. One whose access token still works is left
+  alone.
+- **A renewal whose save failed goes home with its own account.** ccx keeps such
+  a renewal beside the session's login and saves it a few seconds later. When
+  the session had moved to another account by then, it was put in the place of
+  that account's login, and saved as that account's when the session ended. The
+  move now saves it first, and is tried again while it cannot.
 - **"Adopted the working one" is said only of a login that was checked.** A
   session start whose stored login was dead took a live session's copy and
   said it had adopted a working login before asking about it; that copy was

@@ -67,6 +67,37 @@ describe('following a running Claude by its own records', () => {
     expect(watch.poll().refusals.map((r) => r.at)).toEqual([launchedAt + 30]);
   });
 
+  it('says when the main thread was last answered, and no longer once it was refused since, for whatever', () => {
+    const { dir, record, inConversation } = folder();
+    const at = Date.now();
+    const watch = createRecordWatch({ configDir: dir, startsNew: true, launchedAt: at });
+    inConversation(FIRST, at);
+    watch.noteConversation(PID);
+    const answer = (when: number) => ({
+      type: 'assistant',
+      isSidechain: false,
+      timestamp: new Date(when).toISOString(),
+      message: { model: 'claude-opus-5-5', content: [] },
+    });
+    const forLogin = (when: number) => ({ ...refusal(when), error: 'authentication_failed', apiError: null, apiErrorStatus: 401 });
+    const after = (...entries: unknown[]): number => {
+      appendFileSync(record(FIRST), entries.map(line).join(''));
+      watch.poll();
+      return watch.answeredAt() && watch.answeredAt() - at;
+    };
+    expect(after(answer(at + 10))).toBe(10);
+    expect(after(forLogin(at + 20))).toBe(0);
+    expect(after(answer(at + 30))).toBe(30);
+    expect(after(refusal(at + 40))).toBe(0);
+    expect(after(answer(at + 50), forLogin(at + 60))).toBe(0);
+    expect(after(answer(at + 70))).toBe(70);
+    // A subagent's is not the main thread's.
+    const subagent = path.join(path.dirname(record(FIRST)), FIRST, 'subagents', 'agent-a1.jsonl');
+    mkdirSync(path.dirname(subagent), { recursive: true });
+    writeFileSync(subagent, line({ ...forLogin(at + 80), isSidechain: true }));
+    expect(after()).toBe(70);
+  });
+
   it("takes no word from a per-process record older than this Claude's launch", () => {
     const { dir, inConversation } = folder();
     const launchedAt = Date.now();

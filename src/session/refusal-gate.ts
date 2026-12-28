@@ -1,4 +1,4 @@
-import type { LoginRefusal, Refusal, RefusalFollower } from './transcript.js';
+import { laterRefusal, type LoginRefusal, type Refusal, type RefusalFollower } from './transcript.js';
 
 /**
  * A say in which refused turns a session's ccx acts on.
@@ -44,7 +44,9 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
   return {
     poll(id) {
       // Nothing is read while held, so the next look after it still has all of it.
-      if (gate.held()) return { readable, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null };
+      if (gate.held()) {
+        return { readable, refusals: [], promptAt: null, answeredAt: null, refusedAt: null, subagentsWrote: false, signedOut: null };
+      }
       const news = follower.poll(id);
       readable = news.readable;
       const { promptAt, answeredAt } = news;
@@ -54,7 +56,9 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
       if (promptAt !== null && promptAt - (promptedSince ??= promptAt) >= UNANSWERED_MS) gate.unanswered?.();
       if (answeredAt !== null || news.refusals.length > 0 || news.signedOut) promptedSince = null;
 
-      if (news.signedOut) waiting = { text: news.signedOut.text, at: news.signedOut.at ?? Date.now(), until: 0 };
+      if (news.signedOut && laterRefusal(waiting, news.signedOut) !== waiting) {
+        waiting = { text: news.signedOut.text, at: news.signedOut.at ?? Date.now(), until: 0 };
+      }
       // One read can bring the refusal and what came after it.
       if (waiting && Math.max(promptAt ?? 0, answeredAt ?? 0) > waiting.at) waiting = null;
       let signedOut: LoginRefusal | null = null;
