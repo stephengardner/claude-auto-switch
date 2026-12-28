@@ -7,6 +7,7 @@ import {
   writeCredentialSteps,
 } from '../accounts/credential-storage.js';
 import {
+  credentialFingerprintSteps,
   credentialPath,
   isUsableCredentialSteps,
   previousCredentialPath,
@@ -72,6 +73,11 @@ export interface RefreshOutcome {
    * instead of on every check.
    */
   alreadyKnown?: true;
+  /**
+   * With `needs-login`: the request was turned away without a word that the
+   * refresh token itself is finished, so nothing was written down about it.
+   */
+  unproven?: true;
 }
 
 interface OauthBlock {
@@ -470,7 +476,8 @@ async function performRenewal(
         // Written down as well, so a later process knows before it acts.
         if (ctx) rememberDeadLogin(identity, detail, ctx);
       }
-      return { status: dead ? 'needs-login' : 'unavailable', detail };
+      if (!dead) return { status: 'unavailable', detail };
+      return { status: 'needs-login', detail, ...(refreshTokenRejected ? {} : { unproven: true }) };
     }
 
     let payload: { access_token?: string; refresh_token?: string; expires_in?: number };
@@ -480,6 +487,10 @@ async function performRenewal(
       return { status: 'unavailable', detail: `unreadable token response: ${(err as Error).message}` };
     }
     if (!payload.access_token) return { status: 'unavailable', detail: 'token response had no access token' };
+
+    // Signed in again here while the endpoint was asked: that login is the newer one, and is left alone.
+    const since = await runOnTimers(credentialFingerprintSteps(accountDir, keychainOnTimers));
+    if (since !== null && since !== sha256Fingerprint(refreshToken)) return { status: 'not-needed' };
 
     const updated: Record<string, unknown> = {
       ...raw,

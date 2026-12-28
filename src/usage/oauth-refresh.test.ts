@@ -181,10 +181,25 @@ describe('a login the endpoint has already refused', () => {
         fetchImpl: jsonFetch(testCase.status, testCase.body),
       });
       expect(outcome.status, JSON.stringify(testCase)).toBe('needs-login');
+      // Said with it, for a caller that acts on the login being finished.
+      expect(outcome.unproven, JSON.stringify(testCase)).toBe(testCase.remembered ? undefined : true);
       // The durable half is the one that must be strict.
       expect(existsSync(path.join(ctx.env.CLAUDE_AUTO_SWITCH_HOME, 'dead-logins.json')), JSON.stringify(testCase))
         .toBe(testCase.remembered);
     }
+  });
+
+  it('never writes over a login signed in with while the endpoint was asked', async () => {
+    const dir = account({ accessToken: 'old', refreshToken: 'r-asked', expiresAt: now() - HOUR });
+    const file = path.join(dir, '.credentials.json');
+    const signedIn = JSON.stringify({ claudeAiOauth: { accessToken: 'new', refreshToken: 'r-signed-in', expiresAt: now() + HOUR } });
+    const answers = jsonFetch(200, { access_token: 'renewed', refresh_token: 'r-renewed', expires_in: 3_600 });
+    const fetchImpl = ((...args: Parameters<typeof fetch>) => {
+      writeFileSync(file, signedIn);
+      return answers(...args);
+    }) as typeof fetch;
+    expect((await refreshCredentialIfExpired(dir, { now, fetchImpl })).status).toBe('not-needed');
+    expect(readFileSync(file, 'utf8')).toBe(signedIn);
   });
 
   it('does NOT remember a transient failure, so a blip stays retryable', async () => {

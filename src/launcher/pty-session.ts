@@ -78,7 +78,7 @@ export type CapDecision =
   /** Nothing was done; the child runs on as it was. */
   | { kind: 'left' }
   /** Moved to `account` under the live child, with a prompt to type into it if one is due. */
-  | { kind: 'relieved'; account: string; carryOn?: { prompt: string; canRelaunch: boolean } }
+  | { kind: 'relieved'; account: string; carryOn?: { prompt: string; canRelaunch: boolean; keepsDraft?: true } }
   /** Not moved yet, since the child holds a lock the move waits for: asked again after `afterMs`, about the same limit. */
   | { kind: 'retry'; afterMs: number };
 
@@ -216,6 +216,8 @@ export interface PtySessionOptions {
    * last key. Injected in tests; production waits a minute.
    */
   typingHoldMs?: number;
+  /** Called as Claude exits, before what is still being checked has been waited out. */
+  onExited?: () => void;
   /** How long each step of typing that prompt waits. Injected in tests; production uses the defaults in carry-on. */
   carryOnTiming?: Partial<CarryOnTiming>;
   /**
@@ -493,7 +495,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
         watched = { conversation, since: Date.now() };
       }
       // Not a limit, so watched even when limits are not.
-      if (seen.signedOut !== null) onSignedOut(seen.signedOut);
+      if (seen.signedOut !== null) onSignedOut(seen.signedOut.text);
       if (seen.refusals.length === 0 || limitsIgnored()) return;
       for (const refusal of seen.refusals) {
         const { text, hit } = hitOf(refusal);
@@ -548,6 +550,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
                 refusedAt,
                 stalled: true,
                 canRelaunch: verdict.carryOn.canRelaunch,
+                keepsDraft: true,
                 ...(options.carryOnTiming ? { timing: options.carryOnTiming } : {}),
               });
             }
@@ -788,6 +791,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
               prompt: decision.carryOn.prompt,
               movedAt: Date.now(),
               ...(pending.refusedAt !== undefined ? { refusedAt: pending.refusedAt } : {}),
+              ...(decision.carryOn.keepsDraft ? { keepsDraft: true } : {}),
               // The main thread stopped on the limit unless only a subagent met
               // it: now, while the subagent's was checked, or at the move this
               // one follows.
@@ -1106,6 +1110,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
       // through told the shell "undefined", which reads as success.
       const exitCode = normalizeExitCode(report);
       exited = true;
+      options.onExited?.();
       exitSub.dispose();
       if (switchPoll) clearInterval(switchPoll);
       // Stop routing keystrokes here, but leave OUR OWN terminal mode alone: the
@@ -1241,7 +1246,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
           if (final.readable && !ignoring) recordReadable = true;
           // A "Please run /login" written just before the exit is asked about
           // too; finalize waits for the answer.
-          if (final.signedOut !== null) onSignedOut(final.signedOut, true);
+          if (final.signedOut !== null) onSignedOut(final.signedOut.text, true);
           // The main thread's only, as above.
           const lastRefusal = ignoring
             ? undefined

@@ -394,7 +394,7 @@ export function runHeadlessSession(options: HeadlessSessionOptions): Promise<Ses
     const seen = record.poll(conversation);
     recordReadable = recordReadable || seen.readable;
     // Not a limit, so watched even when limits are not.
-    if (seen.signedOut !== null) loginEvidence(seen.signedOut);
+    if (seen.signedOut !== null) loginEvidence(seen.signedOut.text);
     if (seen.refusals.length === 0 || limitsIgnored()) return;
     for (const refusal of seen.refusals) {
       // A subagent's refusal ends nothing here: a headless run cannot be moved

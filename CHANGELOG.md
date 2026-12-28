@@ -22,16 +22,24 @@ semantic versioning.
   where it is. When the token endpoint refuses, the account leaves rotation and
   the session moves in place to another account, as it does for a limit. When
   nothing can be learned in time, it moves all the same, the account stays in
-  rotation, and its login is asked about again a few minutes later. It moves
-  once that way: a session is not passed back and forth between accounts nothing
-  can be learned about, and with no other account to go to it stays where it is.
-  A worker takes the same answers by relaunch. Each outcome, with its reason, is
-  in the event log.
+  rotation, and its login is asked about again a few minutes later. A worker
+  takes the same answers by relaunch. Each outcome, with its reason, is in the
+  event log.
+- **A session is not passed round for it.** An account whose login was refused
+  in a run is not gone back to until it holds another login, and a run moves for
+  a refused login at most once for each other account it has. After that, or
+  with no other account to go to, it stays where it is and the event log says
+  so.
+- **A refusal that is no longer true moves nothing.** One recorded before the
+  session's login was renewed or replaced, or read again in an old
+  conversation, renews no login and moves no session.
 - **A move for a refused login waits for whoever is typing.** With text in
   Claude's input box that has not been sent, or a dialog open, and a key pressed
   within the last minute, the session is left alone until they stop. If they
   signed in again meanwhile, it stays on that login; if they close Claude, it
-  closes.
+  closes. Where the login turns out to work, a draft in the input box is never
+  relaunched over: it is left as it is, and the event log says that the login
+  works again.
 - **The accounts' logins are kept safe while it is decided.** A session's copy
   that the token endpoint refused, or that is older than the login the account
   holds, is never saved over the account's (the event log says
@@ -39,7 +47,12 @@ semantic versioning.
   carried into a running session. A refresh token works a single time, so
   sessions refused together renew the login they share once, in the account's
   folder and under its lock, and the others take up the result. A renewal that
-  answers after the session has moved on is saved for its own account.
+  answers after the session has moved on is saved for its own account, and none
+  is written over a login signed in with while it was under way. A login only
+  the session holds is not left behind while something else is writing to
+  its account: the move is tried again. And when Claude is closed while a
+  renewal is under way, ccx says after three seconds what it is waiting for, up
+  to half a minute.
 - **A session started when every account looked out of room is carried on when
   its login is refused**, where the whole run used to end.
 - **A saved login with no refresh token leaves rotation once it stops working.**

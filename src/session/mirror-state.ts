@@ -22,7 +22,8 @@
  * backwards should be testable on its own.
  */
 
-export type SaveOutcome = 'settled' | 'retry';
+/** Settled; or to be tried again, as something did not work or, when `busy`, something else was writing there. */
+export type SaveOutcome = 'settled' | 'retry' | 'busy';
 
 export interface MirrorState {
   /** Fingerprint of the credential already dealt with, or '' for none. */

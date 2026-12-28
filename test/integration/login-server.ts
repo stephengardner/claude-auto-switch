@@ -1,12 +1,16 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { vi } from 'vitest';
 import { addCommand } from '../../src/commands/add.js';
 import { loadConfig } from '../../src/config/config.js';
+import { configHome } from '../../src/config/paths.js';
 import type { CliContext } from '../../src/context.js';
+import { readEvents } from '../../src/events/log.js';
 import { readOauthToken, type LimitProbeResult } from '../../src/usage/limit-probe.js';
 import { sha256Fingerprint } from '../../src/util/fingerprint.js';
+import { TYPEABLE } from './typeable-claude.js';
 
 /**
  * Anthropic, as far as a login is concerned: the usage read that says whether
@@ -94,9 +98,11 @@ export async function signedInAccount(context: CliContext, home: string, name: s
  * when something else happens. `renewalMs`: how long the token endpoint takes
  * to answer, the renewal being made at once. `onRenewal`: called with each
  * refresh token as it arrives, for what happens elsewhere at that moment.
+ * `vague`: the token endpoint turns every request away with a bare 401, which
+ * says nothing about the refresh token sent.
  */
 export function loginServer(
-  options: { slowMs?: number; renewalMs?: number; onRenewal?: (refresh: string) => void } = {},
+  options: { slowMs?: number; renewalMs?: number; onRenewal?: (refresh: string) => void; vague?: true } = {},
 ): LoginServer {
   const revoked = new Set<string>();
   const refused = new Set<string>();
@@ -112,6 +118,10 @@ export function loginServer(
     options.onRenewal?.(refresh);
     if ([...unreachable].some((name) => refresh.startsWith(`r-${name}`))) {
       return Promise.reject(new Error('the token endpoint could not be reached'));
+    }
+    if (options.vague) {
+      const body = { error: { type: 'authentication_error', message: 'unavailable' } };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 401 }));
     }
     const spent = refused.has(refresh);
     refused.add(refresh);
@@ -151,3 +161,45 @@ export function loginServer(
     renewals,
   };
 }
+
+/** What Claude says when its access token had expired. */
+export const EXPIRED = 'Please run /login · API Error: 401 OAuth access token has expired';
+
+interface LoggedEvent {
+  msg: string;
+  kind?: string;
+  data?: Record<string, unknown>;
+}
+export const eventsOf = (context: CliContext, kind: string): LoggedEvent[] =>
+  (readEvents(configHome(context.ctx), 300) as LoggedEvent[]).filter((e) => e.kind === kind);
+
+interface StoredLogin {
+  account: string;
+  claudeAiOauth: { accessToken: string; refreshToken: string };
+}
+export const loginIn = (dir: string): StoredLogin =>
+  JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8')) as StoredLogin;
+
+/** A session refused for its login 2.5 s in, on the accounts `refuseOn` names, or on whichever it is on when empty. */
+export const refusedForLogin = (runsLog: string, refuseOn: string, says?: string): Record<string, string> => ({
+  FAKE_CLAUDE_RUNS_LOG: runsLog,
+  FAKE_CLAUDE_IDLE_MS: '20000',
+  FAKE_CLAUDE_SESSION_RECORD: '1',
+  FAKE_CLAUDE_TRANSCRIPT: '1',
+  FAKE_CLAUDE_REFUSE_AFTER_MS: '2500',
+  FAKE_CLAUDE_REFUSE_AS: 'signed-out',
+  FAKE_CLAUDE_REFUSE_ON: refuseOn,
+  ...(says ? { FAKE_CLAUDE_SIGNED_OUT_SAYS: says } : {}),
+});
+
+/** The same, in a Claude that can be typed into and is done once it has answered one prompt. */
+export const typeable = (runsLog: string, refuseOn: string, says?: string): Record<string, string> => ({
+  ...TYPEABLE,
+  ...refusedForLogin(runsLog, refuseOn, says),
+  FAKE_CLAUDE_EXIT_AFTER_PROMPTS: '1',
+});
+
+export const newHome = (what: string): { home: string; runsLog: string } => {
+  const home = mkdtempSync(path.join(tmpdir(), `cas-signed-out-${what}-`));
+  return { home, runsLog: path.join(home, 'runs.jsonl') };
+};

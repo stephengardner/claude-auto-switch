@@ -418,9 +418,14 @@ describe('a turn refused because the login no longer works', () => {
   });
 
   it('is told apart from a limit, with the wording Claude showed', () => {
-    expect(signedOutIn(signedOut())).toBe('Login expired · Please run /login');
-    expect(signedOutIn(signedOut('x', { error: 'authentication_error' }))).toBe('x');
-    expect(signedOutIn(signedOut('x', { error: '', apiErrorStatus: 401 }))).toBe('x');
+    expect(signedOutIn(signedOut())?.text).toBe('Login expired · Please run /login');
+    expect(signedOutIn(signedOut('x', { error: 'authentication_error' }))?.text).toBe('x');
+    expect(signedOutIn(signedOut('x', { error: '', apiErrorStatus: 401 }))?.text).toBe('x');
+    // With when Claude recorded it, which says whether it is about the login held now.
+    expect(signedOutIn(signedOut('x', { timestamp: '2026-01-02T03:04:05.006Z' }))).toEqual({
+      text: 'x',
+      at: Date.parse('2026-01-02T03:04:05.006Z'),
+    });
     expect(refusalIn(signedOut())).toBeNull();
     expect(signedOutIn(refused())).toBeNull();
     expect(signedOutIn(answered)).toBeNull();
@@ -433,13 +438,13 @@ describe('a turn refused because the login no longer works', () => {
     const follow = createRefusalFollower(dir);
     follow.poll(ID);
     appendFileSync(file, line(signedOut('first')) + line(signedOut('Please run /login · API Error: 401')));
-    expect(follow.poll(ID)).toMatchObject({ refusals: [], signedOut: 'Please run /login · API Error: 401' });
+    expect(follow.poll(ID)).toMatchObject({ refusals: [], signedOut: { text: 'Please run /login · API Error: 401' } });
     expect(follow.poll(ID).signedOut).toBeNull();
 
     const record = path.join(path.dirname(file), ID, 'subagents', 'agent-a1.jsonl');
     mkdirSync(path.dirname(record), { recursive: true });
     writeFileSync(record, line(signedOut('from a subagent', { isSidechain: true })));
-    expect(follow.poll(ID).signedOut).toBe('from a subagent');
+    expect(follow.poll(ID).signedOut).toEqual({ text: 'from a subagent', at: null });
   });
 
   it('is not news when a resumed conversation met it before', () => {

@@ -1,18 +1,26 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../../src/commands/run.js';
 import { setActive } from '../../src/state/active.js';
 import { configHome } from '../../src/config/paths.js';
-import { readEvents } from '../../src/events/log.js';
 import { readSwitchEvents } from '../../src/events/switch-events.js';
 import { hasWorkingLogin } from '../../src/accounts/account-login.js';
 import { leasePath } from '../../src/session/lease.js';
 import { sessionDirFor } from '../../src/session/session-dir.js';
-import type { CliContext } from '../../src/context.js';
-import { loginContext, loginServer, signedInAccount, signIn } from './login-server.js';
-import { FAKE_ENV, PTY_AVAILABLE, QUICK, TYPEABLE, dueLogin, freshUsage, launches, prompts, readLog, waitFor } from './typeable-claude.js';
+import {
+  EXPIRED,
+  eventsOf,
+  loginContext,
+  loginIn,
+  loginServer,
+  newHome,
+  refusedForLogin,
+  signedInAccount,
+  signIn,
+  typeable,
+} from './login-server.js';
+import { FAKE_ENV, PTY_AVAILABLE, QUICK, dueLogin, freshUsage, launches, prompts, readLog, waitFor } from './typeable-claude.js';
 
 /**
  * What a turn refused for its login must never cost, whoever else is on that
@@ -25,47 +33,7 @@ import { FAKE_ENV, PTY_AVAILABLE, QUICK, TYPEABLE, dueLogin, freshUsage, launche
  * behind: a login they saved, a lock they hold, an account they announced.
  */
 
-const EXPIRED = 'Please run /login · API Error: 401 OAuth access token has expired';
 const LOCK = '.oauth_refresh.lock';
-
-interface LoggedEvent {
-  msg: string;
-  kind?: string;
-  data?: Record<string, unknown>;
-}
-const eventsOf = (context: CliContext, kind: string): LoggedEvent[] =>
-  (readEvents(configHome(context.ctx), 300) as LoggedEvent[]).filter((e) => e.kind === kind);
-
-interface StoredLogin {
-  account: string;
-  claudeAiOauth: { accessToken: string; refreshToken: string };
-}
-const loginIn = (dir: string): StoredLogin =>
-  JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8')) as StoredLogin;
-
-/** A session refused for its login 2.5 s in, on the accounts `refuseOn` names, or on whichever it is on when empty. */
-const refusedForLogin = (runsLog: string, refuseOn: string, says?: string): Record<string, string> => ({
-  FAKE_CLAUDE_RUNS_LOG: runsLog,
-  FAKE_CLAUDE_IDLE_MS: '20000',
-  FAKE_CLAUDE_SESSION_RECORD: '1',
-  FAKE_CLAUDE_TRANSCRIPT: '1',
-  FAKE_CLAUDE_REFUSE_AFTER_MS: '2500',
-  FAKE_CLAUDE_REFUSE_AS: 'signed-out',
-  FAKE_CLAUDE_REFUSE_ON: refuseOn,
-  ...(says ? { FAKE_CLAUDE_SIGNED_OUT_SAYS: says } : {}),
-});
-
-/** The same, in a Claude that can be typed into and is done once it has answered one prompt. */
-const typeable = (runsLog: string, refuseOn: string, says?: string): Record<string, string> => ({
-  ...TYPEABLE,
-  ...refusedForLogin(runsLog, refuseOn, says),
-  FAKE_CLAUDE_EXIT_AFTER_PROMPTS: '1',
-});
-
-const newHome = (what: string): { home: string; runsLog: string } => {
-  const home = mkdtempSync(path.join(tmpdir(), `cas-signed-out-${what}-`));
-  return { home, runsLog: path.join(home, 'runs.jsonl') };
-};
 
 describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a turn refused for its login, and the logins around it', () => {
   afterEach(() => {
@@ -333,4 +301,56 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a turn refused for its login
       expect(existsSync(path.join(dirA, LOCK))).toBe(false);
     },
   );
+
+  describe('with something else writing to the account a session is to leave', () => {
+    const held = async (what: string) => {
+      const { home, runsLog } = newHome(what);
+      Object.assign(process.env, typeable(runsLog, 'A'), { FAKE_CLAUDE_REFUSE_AS: '' });
+      const context = {
+        ...loginContext(home, loginServer()),
+        carryOn: QUICK,
+        verifyCap: () => Promise.resolve('limited' as const),
+      };
+      const dirA = await signedInAccount(context, home, 'A', 'a@example.com');
+      await signedInAccount(context, home, 'B', 'b@example.com');
+      freshUsage(home, ['A', 'B']);
+      setActive('A', context.ctx);
+      const running = runCommand(context, []);
+      await waitFor('the launch', () => readLog(runsLog), (log) => launches(log).length === 1);
+      const moves = (): unknown[] => eventsOf(context, 'cap-relief').map((e) => [e.data?.from, e.data?.to]);
+      const stored = (): unknown => loginIn(dirA).claudeAiOauth.refreshToken;
+      return { context, lock: path.join(dirA, LOCK), running, moves, stored, log: () => readLog(runsLog) };
+    };
+
+    it('neither leaves a login only the session holds behind, nor saves it past the lock', { timeout: 60_000 }, async () => {
+      const { context, lock, running, moves, stored, log } = await held('locked');
+      // Its Claude renewed the login meanwhile.
+      signIn(sessionDirFor(process.pid, context.ctx), 'A', { login: 'A7', hours: 9 });
+      mkdirSync(lock);
+      await new Promise((resolve) => setTimeout(resolve, 6_000));
+      const whileLocked = { stored: stored(), moves: moves() };
+      rmdirSync(lock);
+      expect(await running).toBe(0);
+
+      expect(whileLocked).toEqual({ stored: 'r-A', moves: [] });
+      expect(stored()).toBe('r-A7');
+      expect(moves()).toEqual([['A', 'B']]);
+      expect(launches(log()).map((l) => l.marker)).toEqual(['A']);
+    });
+
+    it('waits for nothing when the account holds that very login, there being nothing to save', { timeout: 60_000 }, async () => {
+      const { lock, running, moves, stored } = await held('same');
+      mkdirSync(lock);
+      try {
+        await waitFor('the move', moves, (made) => made.length > 0);
+        expect(existsSync(lock)).toBe(true);
+      } finally {
+        rmdirSync(lock);
+      }
+      expect(await running).toBe(0);
+
+      expect(moves()).toEqual([['A', 'B']]);
+      expect(stored()).toBe('r-A');
+    });
+  });
 });

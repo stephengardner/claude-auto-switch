@@ -89,6 +89,9 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
       return { state: 'renewed' };
     case 'needs-login': {
       const detail = renewal.detail ?? rejected.message;
+      // Called finished only where it is written down as finished, or what is
+      // said of the account and what rotation does with it disagree.
+      if (renewal.unproven) return { state: 'unknown', detail };
       return { state: 'finished', detail, onHold: isOnHold(detail) };
     }
     default:

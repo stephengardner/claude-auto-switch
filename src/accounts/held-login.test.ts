@@ -34,10 +34,12 @@ function scene(sessions: number) {
   const sent: string[] = [];
   /** The token endpoint, where a refresh token works once. */
   let refuse = false;
+  let onSent = (): void => {};
   const fetchImpl = ((_url: string, init: RequestInit) => {
     const { refresh_token: token } = JSON.parse(String(init.body)) as { refresh_token: string };
     const spent = refuse || sent.includes(token);
     sent.push(token);
+    onSent();
     const body = spent
       ? { error: 'invalid_grant', error_description: 'Refresh token not found or invalid' }
       : { access_token: `at-of-${token}`, refresh_token: `after-${token}`, expires_in: 28_800 };
@@ -53,6 +55,9 @@ function scene(sessions: number) {
     sent,
     refuseAll: () => {
       refuse = true;
+    },
+    onSent: (act: () => void) => {
+      onSent = act;
     },
     renew: (dir: string, stillOn = true) =>
       renewHeldLogin(account, dir, { ctx, rejected, renewStored, stillOn: () => stillOn }),
@@ -108,6 +113,17 @@ describe('renewing a login a session and its account both hold', () => {
     expect((await s.renew(s.dirs[0]!, false)).status).toBe('unavailable');
     expect(credentialFingerprint(s.account.dir)).toBe(sha256Fingerprint('after-rt-1'));
     expect(readFileSync(credentialPath(s.dirs[0]!), 'utf8')).toBe(before);
+  });
+
+  it('leaves a login signed in with here while the renewal was under way alone', async () => {
+    const s = scene(1);
+    const dir = s.dirs[0]!;
+    const signedIn = JSON.stringify({ claudeAiOauth: { accessToken: 'at-new', refreshToken: 'rt-new', expiresAt: Date.now() + 9_000_000 } });
+    s.onSent(() => writeFileSync(credentialPath(dir), signedIn));
+    expect((await s.renew(dir)).status).toBe('not-needed');
+    expect(readFileSync(credentialPath(dir), 'utf8')).toBe(signedIn);
+    // What the renewal brought is the account's all the same.
+    expect(credentialFingerprint(s.account.dir)).toBe(sha256Fingerprint('after-rt-1'));
   });
 
   it('is not for a session holding another login than its account, nor for one replaced since the refusal', async () => {

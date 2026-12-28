@@ -69,6 +69,11 @@ describe('asking Anthropic whether a login still works', () => {
     });
   });
 
+  it('cannot tell when the renewal was turned away without a word that the login is finished', async () => {
+    const renew = async (): Promise<RefreshOutcome> => ({ status: 'needs-login', detail: 'token endpoint 401', unproven: true });
+    expect(await askAboutLogin(dir(), { probe: read(turnedAway), renew })).toEqual({ state: 'unknown', detail: 'token endpoint 401' });
+  });
+
   it('cannot tell when the usage endpoint says anything else, and renews nothing', async () => {
     let renewed = 0;
     const renew = async (): Promise<RefreshOutcome> => {

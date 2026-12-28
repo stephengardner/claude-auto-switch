@@ -204,11 +204,23 @@ again and the carry-on prompt is typed, so the session carries on where it is.
 When the token endpoint refuses it, the account leaves rotation and the session
 moves in place to another account, as for a limit (below). When nothing can be
 learned in time, the session moves all the same, the account stays in rotation,
-and its login is asked about again a few minutes later. Until it has answered,
-no session that left it goes back to it for want of an answer about another:
-with no other account to go to, the session stays where it is, and is not told
-to carry on. Each outcome is in the event log. An account Anthropic put on hold
+and its login is asked about again a few minutes later. A token endpoint that
+turns the renewal away without saying the login is finished counts as nothing
+learned. Each outcome is in the event log. An account Anthropic put on hold
 shows as `on hold`, since signing in again does not bring it back.
+
+A session is not passed round for this. An account whose login was refused in a
+run is not gone back to for another refused login until it holds one Claude was
+not refused with there; for a usage limit it comes after every other account with
+room. And a run moves for a refused login at most once for each other account it
+has. After that, or with no other account to go to, the session stays where it
+is, is not told to carry on, and the event log says so once.
+
+Nor is it moved for old news. A refused turn counts by the time Claude recorded
+it: one from before this Claude was started, or from before the session's login
+was last renewed or replaced, is passed over, and so is one in the 35 seconds
+after that, which Claude may need to read the new login. A turn refused in those
+seconds for the new login itself is acted on at the next refusal.
 
 Several rules keep this from costing a login. Sessions on one account are
 refused together, and a refresh token works once, so the login they share is
@@ -216,13 +228,20 @@ renewed in the account's folder, under its lock, and whoever comes second takes
 up what the first brought back. A copy the token endpoint refused, or one older
 than what the account holds, is never saved over the account's login, and a
 stored login known to be refused is never carried into a session. A login
-signed in with while the check ran is left alone, and the session stays on it.
+signed in with while the check ran is left alone, whatever a renewal under way
+brings back, and the session stays on it.
 A renewal that answers late is saved for its own account: ccx puts no other
-login into that session's folder, and does not end, until it is.
+login into that session's folder, and does not end, until it is. Closing Claude
+can therefore take up to half a minute, and ccx says so after three seconds. A
+login only the session holds is not left behind while something else is writing
+to its account; the move is tried again.
 
 A move for a refused login waits for whoever is at the keyboard: while there is
 text in the input box they have not sent, or a dialog open, and they pressed a
-key within the last minute. Closing Claude then closes it.
+key within the last minute. Closing Claude then closes it. And once the login is
+found to work, a draft in the input box is left as it is: Claude is not
+relaunched to hand it the carry-on prompt, and the event log says that the login
+works again.
 
 **Moving.** A refused turn has already ended, so the session needs another
 account and to be told to carry on. ccx replaces the login under the running

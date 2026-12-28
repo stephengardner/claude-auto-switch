@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { runPtySession, type CapContext, type CarryOnEvent } from '../../src/launcher/pty-session.js';
+import { runPtySession, type CapContext, type CarryOnEvent, type SignedOutVerdict } from '../../src/launcher/pty-session.js';
 import type { SessionOutcome } from '../../src/launcher/hot-swap.js';
 import {
   FAKE_ENV,
@@ -29,7 +29,12 @@ import {
 
 const HOLD_MS = 2_500;
 
-function refusedAtTheKeyboard(onAsked: (press: (text: string) => void) => void): {
+function refusedAtTheKeyboard(
+  onAsked: (press: (text: string) => void) => void,
+  verdict: SignedOutVerdict = { kind: 'move', finished: true },
+  /** Set when the session turns out, at the move, to hold a login that works after all. */
+  onMove: { keepsDraft?: true } = {},
+): {
   log: () => Entry[];
   events: CarryOnEvent[];
   moves: Array<{ at: number; context: CapContext }>;
@@ -67,13 +72,13 @@ function refusedAtTheKeyboard(onAsked: (press: (text: string) => void) => void):
     onConversation: () => {},
     verifySignedOut: () => {
       onAsked(press);
-      return Promise.resolve({ kind: 'move', finished: true });
+      return Promise.resolve(verdict);
     },
     onCapConfirmed: (_hit, context) => {
       moves.push({ at: Date.now(), context });
       if (!context.relieve) return { kind: 'restart' };
       signIn('B');
-      return { kind: 'relieved', account: 'B', carryOn: { prompt: PROMPT, canRelaunch: true } };
+      return { kind: 'relieved', account: 'B', carryOn: { prompt: PROMPT, canRelaunch: true, ...onMove } };
     },
     onCarryOn: (event) => events.push(event),
     carryOnTiming: QUICK,
@@ -129,4 +134,25 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a login refused with somebod
     expect((await claude.outcome).kind).toBe('ok');
     expect(claude.moves).toEqual([]);
   });
+
+  for (const found of ['by the check', 'at the move'] as const) {
+    it(`leaves a draft written before the refusal where it is once the login is found to work, ${found}`, { timeout: 60_000 }, async () => {
+      const claude =
+        found === 'by the check'
+          ? refusedAtTheKeyboard(() => {}, { kind: 'working', account: 'A', carryOn: { prompt: PROMPT, canRelaunch: true } })
+          : refusedAtTheKeyboard(() => {}, undefined, { keepsDraft: true });
+      // Before the login is refused, 1.5 s in.
+      setTimeout(() => claude.press('half a thought'), 700);
+      try {
+        const ended = (events: CarryOnEvent[]): boolean => carryOnEnded(events) || events.some((e) => e.kind === 'relaunch');
+        await waitFor('the end of the prompt', () => claude.events, ended);
+        expect(claude.events).toEqual([expect.objectContaining({ kind: 'done', outcome: 'left' })]);
+        expect(claude.events[0]).toMatchObject({ why: expect.stringMatching(/the login works again/) });
+        expect(prompts(claude.log())).toEqual([]);
+      } finally {
+        claude.end();
+      }
+      expect((await claude.outcome).kind).toBe('ok');
+    });
+  }
 });

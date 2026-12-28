@@ -89,8 +89,16 @@ export function refusalIn(entry: unknown): Refusal | null {
   };
 }
 
+/** A turn refused because its login no longer works. */
+export interface LoginRefusal {
+  /** What Claude showed for it. */
+  text: string;
+  /** When Claude recorded it, by Claude's clock in milliseconds; null when the entry does not say. */
+  at: number | null;
+}
+
 /**
- * What Claude showed for a turn refused because its login no longer works, or
+ * The turn refused because its login no longer works in one record entry, or
  * null when the entry is anything else.
  *
  * Written the same way as a limit, with its own code: "authentication_failed",
@@ -100,23 +108,28 @@ export function refusalIn(entry: unknown): Refusal | null {
  * THIS session holds was turned away, not that the account is finished: that
  * is for the token endpoint to say.
  */
-export function signedOutIn(entry: unknown): string | null {
+export function signedOutIn(entry: unknown): LoginRefusal | null {
   if (typeof entry !== 'object' || entry === null) return null;
   const e = entry as {
     type?: unknown;
     isApiErrorMessage?: unknown;
     error?: unknown;
     apiErrorStatus?: unknown;
+    timestamp?: unknown;
     message?: { content?: unknown };
   };
   if (e.type !== 'assistant' || e.isApiErrorMessage !== true) return null;
   const error = typeof e.error === 'string' ? e.error : '';
   if (error !== 'authentication_failed' && error !== 'authentication_error' && e.apiErrorStatus !== 401) return null;
   const content = Array.isArray(e.message?.content) ? (e.message.content as unknown[]) : [];
-  return content
-    .map((c) => (typeof (c as { text?: unknown })?.text === 'string' ? (c as { text: string }).text : ''))
-    .filter(Boolean)
-    .join('\n');
+  const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+  return {
+    text: content
+      .map((c) => (typeof (c as { text?: unknown })?.text === 'string' ? (c as { text: string }).text : ''))
+      .filter(Boolean)
+      .join('\n'),
+    at: Number.isFinite(at) ? at : null,
+  };
 }
 
 /**
@@ -315,11 +328,11 @@ export interface RecordNews {
    */
   subagentsWrote: boolean;
   /**
-   * What Claude showed for the newest turn refused because its login no longer
-   * works, the main thread's or a subagent's (it is the same login), among what
-   * was just read; null when there was none.
+   * The newest turn refused because its login no longer works, the main
+   * thread's or a subagent's (it is the same login), among what was just read;
+   * null when there was none.
    */
-  signedOut: string | null;
+  signedOut: LoginRefusal | null;
 }
 
 export interface RefusalFollower {
@@ -392,7 +405,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
       const refusals: Refusal[] = [];
       let promptAt: number | null = null;
       let subagentsWrote = false;
-      let signedOut: string | null = null;
+      let signedOut: LoginRefusal | null = null;
       for (const line of lines) {
         if (line.includes('"isApiErrorMessage":true')) {
           const entry = parsed(line);

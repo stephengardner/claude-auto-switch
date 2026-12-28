@@ -151,6 +151,11 @@ export interface CarryOnOptions {
   stalled: boolean;
   /** Whether a relaunch would hand this prompt over (a run with a prompt of its own keeps that one). */
   canRelaunch: boolean;
+  /**
+   * The login under this Claude works again, on the account it was on: nothing
+   * asks for a relaunch but the prompt, so one is never made over a draft.
+   */
+  keepsDraft?: boolean;
   timing?: Partial<CarryOnTiming>;
 }
 
@@ -232,7 +237,11 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
       // where Claude's word cannot: behind a dialog it says only "waiting".
       const subagentWriting =
         view.subagentWroteAt > 0 && view.now - view.subagentWroteAt < t.blockedMs;
-      return view.status?.status === 'busy' || subagentWriting ? wait : step;
+      if (view.status?.status === 'busy' || subagentWriting) return wait;
+      if (options.keepsDraft && !inputBoxEmpty(view)) {
+        return { do: 'done', outcome: 'left', why: 'the login works again, and a draft is in the input box, which is left as it is' };
+      }
+      return step;
     },
     dismissed(now) {
       dismissals += 1;

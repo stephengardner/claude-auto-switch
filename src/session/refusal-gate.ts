@@ -14,6 +14,12 @@ export interface RefusalGate {
   held(): boolean;
   /** A turn to pass over, by what the record says of it. */
   ignores(refusal: Refusal): boolean;
+  /**
+   * Whether a turn refused for the login, recorded at `at` (null when its
+   * entry does not say), is about a login Claude no longer holds, and so no
+   * news of the one it does.
+   */
+  ignoresLogin?(at: number | null): boolean;
 }
 
 /** `follower`, behind `gate`. */
@@ -26,7 +32,11 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
       if (gate.held()) return { readable, refusals: [], promptAt: null, subagentsWrote: false, signedOut: null };
       const news = follower.poll(id);
       readable = news.readable;
-      return { ...news, refusals: news.refusals.filter((refusal) => !gate.ignores(refusal)) };
+      return {
+        ...news,
+        refusals: news.refusals.filter((refusal) => !gate.ignores(refusal)),
+        signedOut: news.signedOut && gate.ignoresLogin?.(news.signedOut.at) ? null : news.signedOut,
+      };
     },
   };
 }

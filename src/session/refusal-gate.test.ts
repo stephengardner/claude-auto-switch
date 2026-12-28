@@ -64,4 +64,17 @@ describe('holding refused turns back', () => {
     for (const at of [1_999, 2_000, 2_500, 3_000, 3_001, null]) record.write(refusal(at));
     expect(gated.poll('id').refusals.map((r) => r.at)).toEqual([1_999, 3_001, null]);
   });
+
+  it('passes over a turn refused for a login Claude no longer holds, and hands on one refused since', () => {
+    let at: number | null = 1_999;
+    const follower: RefusalFollower = {
+      poll: () => ({ readable: true, refusals: [], promptAt: null, subagentsWrote: false, signedOut: { text: 'Login expired', at } }),
+    };
+    const gated = gateRefusals(follower, { held: () => false, ignores: () => false, ignoresLogin: (when) => when !== null && when < 2_000 });
+    expect(gated.poll('id').signedOut).toBeNull();
+    at = 2_000;
+    expect(gated.poll('id').signedOut).toEqual({ text: 'Login expired', at: 2_000 });
+    at = null;
+    expect(gated.poll('id').signedOut).toEqual({ text: 'Login expired', at: null });
+  });
 });

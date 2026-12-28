@@ -101,6 +101,9 @@ function* renewHeldLoginSteps(
     if (!how.stillOn()) {
       return { status: 'unavailable', detail: 'it was renewed for the account, but the session had moved off it by then' };
     }
+    // Signed in again in this session while the endpoint was asked: that login is the newer one.
+    const since = yield* credentialFingerprintSteps(sessionDir, io);
+    if (since !== null && since !== mine) return { status: 'not-needed' };
     const installed = yield* sourceSnapshotSteps(
       account.dir,
       (snapshot) => installCredentialSteps(sessionDir, snapshot, io, { mcp: 'folder' }),

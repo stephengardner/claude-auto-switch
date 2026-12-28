@@ -4,11 +4,12 @@ import { createCarryOn, CARRY_ON_TIMING, type CarryOn, type CarryOnView } from '
 const T = { pickupMs: 1_000, settleMs: 200, submitMs: 500, answerMs: 800, blockedMs: 3_000 };
 const MOVED = 10_000;
 
-function carryOn(over: { stalled?: boolean; canRelaunch?: boolean; refusedAt?: number } = {}): CarryOn {
+function carryOn(over: { stalled?: boolean; canRelaunch?: boolean; refusedAt?: number; keepsDraft?: boolean } = {}): CarryOn {
   return createCarryOn({
     prompt: 'carry on',
     movedAt: MOVED,
     ...(over.refusedAt !== undefined ? { refusedAt: over.refusedAt } : {}),
+    ...(over.keepsDraft ? { keepsDraft: true } : {}),
     stalled: over.stalled ?? true,
     canRelaunch: over.canRelaunch ?? true,
     timing: T,
@@ -127,6 +128,18 @@ describe('when a carry-on prompt may be typed into a live session', () => {
     ).toMatchObject({
       do: 'relaunch',
     });
+  });
+
+  it('never relaunches over a draft where the login works again, whatever keeps the prompt from being typed', () => {
+    const draft = { lastKeyAt: 9_000, endedOnEnter: false };
+    const kept = { do: 'done', outcome: 'left', why: expect.stringMatching(/the login works again/) };
+    expect(carryOn({ keepsDraft: true }).step(view(READY, draft))).toMatchObject(kept);
+    const behindDialog = carryOn({ keepsDraft: true });
+    const dialog = { ...draft, status: { status: 'waiting' as const, forMs: 60_000 } };
+    expect(behindDialog.step(view(READY, dialog))).toEqual({ do: 'wait' });
+    expect(behindDialog.step(view(READY + T.blockedMs, dialog))).toMatchObject(kept);
+    // With nothing typed there is nothing to lose, and a prompt that cannot be typed is handed over.
+    expect(carryOn({ keepsDraft: true }).step(view(READY, { readsPastes: false }))).toMatchObject({ do: 'relaunch' });
   });
 
   it('leaves a session alone rather than relaunch it when it was not stalled, or a relaunch would not say it', () => {

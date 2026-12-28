@@ -596,7 +596,7 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
     isSidechain: false,
     isApiErrorMessage: true,
     error: 'authentication_failed',
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(Date.now() - (Number(process.env.FAKE_CLAUDE_REFUSAL_AGE_MS) || 0)).toISOString(),
     message: {
       model: '<synthetic>',
       role: 'assistant',
