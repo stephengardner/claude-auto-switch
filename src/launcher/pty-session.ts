@@ -389,6 +389,8 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
     };
     /** A move is being held back for them: a Claude they then close was closed, not lost to the refusal. */
     let heldForTyping = false;
+    /** Claude ended with somebody in the middle of something: closed by them, whatever its login's check comes to. */
+    let closedByHand = false;
     let noConversation = false;
     /** Whether a limit turning up now is to be let be (see PtySessionOptions.ignoreLimits). */
     const limitsIgnored = (): boolean =>
@@ -530,7 +532,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
           checkingLogin = false;
           // A switch, or a limit acted on meanwhile, owns the session's
           // outcome, and this check does not take it over.
-          if (switching || cap.isSet() || pendingCapRelief) return;
+          if (switching || cap.isSet() || pendingCapRelief || closedByHand) return;
           if (verdict.kind === 'left') {
             loginQuietUntil = Date.now() + LOGIN_RECHECK_MS;
             // Typed again, or handed over by a relaunch, the prompt would meet
@@ -604,6 +606,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
         lastKeyAt: keyboard.lastKeyAt(),
         endedOnEnter: keyboard.endedOnEnter(),
         promptAt: watch.promptAt(),
+        answeredAt: watch.answeredAt(),
         readsPastes: pasteMode.on(),
         subagentWroteAt,
         // Drawn since Claude began waiting, a moment's slack either side: the
@@ -1111,6 +1114,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
       // through told the shell "undefined", which reads as success.
       const exitCode = normalizeExitCode(report);
       exited = true;
+      closedByHand = somebodyIsTyping();
       options.onExited?.();
       exitSub.dispose();
       if (switchPoll) clearInterval(switchPoll);
@@ -1198,7 +1202,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
         // even if a manual switch owns the outcome; and unless a switch does own
         // it, confirm so the swap loop relaunches on the next account, resuming.
         // Closed by the person it was being held for: an ordinary end, not one to carry on from.
-        if (pendingCapRelief && heldForTyping) {
+        if (pendingCapRelief && (heldForTyping || (pendingCapRelief.login && closedByHand))) {
           pendingCapRelief = null;
           return finalize();
         }

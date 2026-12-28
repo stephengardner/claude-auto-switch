@@ -44,6 +44,24 @@ export function credentialFingerprintSteps(dir: string, io: KeychainIo): Steps<s
   return judgedSteps(credentialPath(dir), io, loginTextFingerprint, null);
 }
 
+/**
+ * Whether two folders hold the very same login, both its tokens: one renewed
+ * without being given a new refresh token differs in the other only.
+ */
+export function* holdSameLoginSteps(a: string, b: string, io: KeychainIo): Steps<boolean> {
+  const tokens = yield* judgedSteps(credentialPath(a), io, loginTokens, null);
+  return tokens !== null && tokens === (yield* judgedSteps(credentialPath(b), io, loginTokens, null));
+}
+
+function loginTokens(text: string): string | null {
+  try {
+    const { accessToken, refreshToken } = (JSON.parse(text) as { claudeAiOauth: Record<string, unknown> }).claudeAiOauth;
+    return accessToken ? JSON.stringify([accessToken, refreshToken]) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** What `judge` makes of the login in `file`, or `otherwise` when it cannot be read. */
 function* judgedSteps<T>(file: string, io: KeychainIo, judge: (text: string) => T, otherwise: T): Steps<T> {
   let text: string;

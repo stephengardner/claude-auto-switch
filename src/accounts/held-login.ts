@@ -88,7 +88,11 @@ function* renewHeldLoginSteps(
     if (!held || sha256Fingerprint(held) !== how.rejected) return { status: 'not-needed' };
 
     const renewal = yield* call(how.renewStored);
+    // Another login came into this session while the endpoint was asked: the answer is not about that one.
+    const since = yield* credentialFingerprintSteps(sessionDir, io);
+    const replaced = since !== null && since !== mine;
     if (renewal.status === 'needs-login') {
+      if (replaced) return { status: 'not-needed' };
       // Refusals are kept by the text of a login's file, and the session's
       // copy can differ from the account's in the MCP sign-ins it keeps.
       if (loginWasRejected(account.dir, how.ctx)) {
@@ -101,9 +105,7 @@ function* renewHeldLoginSteps(
     if (!how.stillOn()) {
       return { status: 'unavailable', detail: 'it was renewed for the account, but the session had moved off it by then' };
     }
-    // Signed in again in this session while the endpoint was asked: that login is the newer one.
-    const since = yield* credentialFingerprintSteps(sessionDir, io);
-    if (since !== null && since !== mine) return { status: 'not-needed' };
+    if (replaced) return { status: 'not-needed' };
     const installed = yield* sourceSnapshotSteps(
       account.dir,
       (snapshot) => installCredentialSteps(sessionDir, snapshot, io, { mcp: 'folder' }),

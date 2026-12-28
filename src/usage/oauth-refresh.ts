@@ -74,8 +74,9 @@ export interface RefreshOutcome {
    */
   alreadyKnown?: true;
   /**
-   * With `needs-login`: the request was turned away without a word that the
-   * refresh token itself is finished, so nothing was written down about it.
+   * With `needs-login`: nothing says that the login is finished, so nothing was
+   * written down about it. The request was turned away without a word on the
+   * refresh token itself, or there is none and the access token still has time.
    */
   unproven?: true;
 }
@@ -359,7 +360,9 @@ function* assessSteps(
     // refused grant, and written down the same way, which is what takes it out
     // of rotation. While that token still works it is left to work.
     const lapsed = !oauth.accessToken || turnedAway || (expiresAt > 0 && expiresAt <= now());
-    if (!lapsed) return { renew: false, outcome: { status: 'needs-login', detail: 'no refresh token stored' } };
+    if (!lapsed) {
+      return { renew: false, outcome: { status: 'needs-login', detail: 'no refresh token stored', unproven: true } };
+    }
     const detail = `no refresh token stored, and its access token ${
       turnedAway ? 'was turned away' : oauth.accessToken ? 'has expired' : 'is empty'
     }`;

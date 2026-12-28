@@ -100,6 +100,7 @@ import {
   resumePromptOff,
   START_PROMPT_MAX_CHARS,
   IN_PLACE_PROMPT,
+  LOGIN_IN_PLACE_PROMPT,
 } from '../session/resume-prompt.js';
 import { DEFAULT_RESUME_PROMPT } from '../config/config.schema.js';
 import { readConversation, readRunningModel, rememberReport } from '../session/claude-report.js';
@@ -111,6 +112,7 @@ import {
   sessionIdentityEmail,
   credentialFingerprint,
   credentialFingerprintSteps,
+  holdSameLoginSteps,
   hasUsableLogin,
   nudgeLoginReread,
 } from '../accounts/credential-vault.js';
@@ -643,12 +645,12 @@ export async function runInteractiveHotSwap(
    * does, so in place it gets the wording for that; a prompt the session armed,
    * or one the person set, is theirs and is typed as written.
    */
-  const inPlaceCarryOn = (): { prompt: string; canRelaunch: boolean } | null => {
+  const inPlaceCarryOn = (forLogin: boolean): { prompt: string; canRelaunch: boolean } | null => {
     const carryOn = relaunchPrompt();
     if (carryOn === null) return null;
     const unchangedDefault = carryOn.source === 'default' && carryOn.prompt === DEFAULT_RESUME_PROMPT;
     return {
-      prompt: unchangedDefault ? IN_PLACE_PROMPT : carryOn.prompt,
+      prompt: !unchangedDefault ? carryOn.prompt : forLogin ? LOGIN_IN_PLACE_PROMPT : IN_PLACE_PROMPT,
       canRelaunch: withResumePrompt(relaunchArgs(args, conversationId()), carryOn.prompt).applied,
     };
   };
@@ -1026,8 +1028,7 @@ export async function runInteractiveHotSwap(
       return 'settled';
     }
     // The account holds this very login: nothing to save, whoever has its lock.
-    const held = yield* credentialFingerprintSteps(sessionDir, io);
-    if (held !== null && held === (yield* credentialFingerprintSteps(account.dir, io))) {
+    if (yield* holdSameLoginSteps(sessionDir, account.dir, io)) {
       if (mcp === 'park') yield* parkSessionMcpLogins(account, io);
       return 'settled';
     }
@@ -1715,7 +1716,7 @@ export async function runInteractiveHotSwap(
       const what =
         left === null
           ? 'before this Claude held the one it has now, so nothing is done about it'
-          : `just after ccx replaced or renewed it: looked at again in ${Math.ceil(left / 1000)} s, unless a prompt is taken first`;
+          : `just after ccx replaced or renewed it: looked at again in ${Math.ceil(left / 1000)} s, unless a prompt is taken or another conversation opened first`;
       const data = { account: current?.name, outcome: passed ? 'passed-over' : 'waits' };
       logEvent(`a turn was refused for its login ${what}`, { kind: 'signed-out-check', data });
       return left;
@@ -1845,7 +1846,7 @@ export async function runInteractiveHotSwap(
    */
   const askAfterRefusal = async (
     on: Account,
-    expired: boolean,
+    said: { expired: boolean; late: boolean },
     refused: { login: string | null },
     deadline: number,
   ): Promise<RefusedLoginAnswer> => {
@@ -1915,13 +1916,14 @@ export async function runInteractiveHotSwap(
       carriedIn = false;
       const own = await askLogin(sessionDir, {
         renew: (_dir, rejected) => renewHere(rejected),
-        refused: { expired },
+        refused: said,
       });
       if (carriedIn && own.state === 'renewed') return { state: 'carried' };
       if (own.state !== 'finished') return own;
       // The account's copy of the very login just refused (the same refresh
       // token, or with none, the same access token): both are written down.
-      if (credentialFingerprint(on.dir) === credentialFingerprint(sessionDir)) return own;
+      const here = credentialFingerprint(sessionDir);
+      if (here !== null && here === credentialFingerprint(on.dir)) return own;
       const stored = await askLogin(on.dir, { renew: (_dir, rejected) => renewStored(on, rejected) });
       if (stored.state === 'finished') return stored;
       if (stored.state === 'unknown') {
@@ -2052,7 +2054,7 @@ export async function runInteractiveHotSwap(
     loginMendedAt = Date.now();
     refusedLogins.carriesOn(on.name);
     saidStayingOn = null;
-    const carryOn = inPlaceCarryOn();
+    const carryOn = inPlaceCarryOn(true);
     return carryOn && { ...carryOn, keepsDraft: true };
   };
   const checkSignedOut = async (text: string, at: number | null): Promise<SignedOutVerdict> => {
@@ -2069,7 +2071,7 @@ export async function runInteractiveHotSwap(
     capChecks += 1;
     let answer: RefusedLoginAnswer;
     try {
-      answer = (await within(() => askAfterRefusal(on, !late && SAYS_EXPIRED.test(text), refusedLogin, deadline), LOGIN_CHECK_MS)) ?? {
+      answer = (await within(() => askAfterRefusal(on, { expired: !late && SAYS_EXPIRED.test(text), late }, refusedLogin, deadline), LOGIN_CHECK_MS)) ?? {
         state: 'unknown',
         detail: `no answer came within ${LOGIN_CHECK_MS / 1000} s`,
       };
@@ -3091,7 +3093,7 @@ export async function runInteractiveHotSwap(
           return { kind: 'relieved', account: on.name, ...(prompt ? { carryOn: prompt } : {}) };
         }
 
-        const carryOn = inPlaceCarryOn();
+        const carryOn = inPlaceCarryOn(opts.login !== undefined);
         const relaunchDelivers = carryOn?.canRelaunch ?? false;
         // A session stopped on the limit, with a prompt due that cannot be typed
         // into this Claude, is relaunched as before: left in place it would sit

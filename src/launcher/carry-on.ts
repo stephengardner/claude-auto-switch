@@ -82,6 +82,8 @@ export interface CarryOnView {
   endedOnEnter: boolean;
   /** When Claude last recorded a prompt typed at its terminal; 0 for never. */
   promptAt: number;
+  /** When it last recorded an answer to its main thread; 0 for never. */
+  answeredAt: number;
   /** Whether Claude has asked the terminal to mark pastes (see paste-mode). */
   readsPastes: boolean;
   /** When a subagent's record was last seen to grow; 0 for never. */
@@ -162,6 +164,8 @@ export interface CarryOnOptions {
 export function createCarryOn(options: CarryOnOptions): CarryOn {
   const t = { ...CARRY_ON_TIMING, ...options.timing };
   let stalled = options.stalled;
+  /** When the main thread stopped on a refused login; an answer since says it went on. */
+  let stoppedAt = options.refusedAt ?? Infinity;
   let typedAt: number | null = null;
   /** Claude took what was last typed as a prompt. */
   let taken = false;
@@ -192,6 +196,7 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
         ? { do: 'done', outcome: 'delivered', why: 'Claude took it and was not refused' }
         : wait;
     }
+    if (view.answeredAt > stoppedAt) return { do: 'done', outcome: 'attended', why: 'a turn was answered since' };
     const typingSince = options.refusedAt !== undefined && view.lastKeyAt >= options.refusedAt && !inputBoxEmpty(view);
     if (view.lastKeyAt >= options.movedAt || typingSince) {
       return { do: 'done', outcome: 'attended', why: 'somebody is at the keyboard' };
@@ -256,6 +261,7 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
     refused(now, promptAt) {
       // Whatever started the move, the main thread has stopped on a refusal now.
       stalled = true;
+      if (options.refusedAt !== undefined) stoppedAt = now;
       // Typed but never taken: it is still in the box, so it is not typed
       // again on top of itself. The submit deadline decides what happens.
       if (typedAt === null || !(taken || promptAt >= typedAt)) return;

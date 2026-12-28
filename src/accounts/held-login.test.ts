@@ -126,6 +126,16 @@ describe('renewing a login a session and its account both hold', () => {
     expect(credentialFingerprint(s.account.dir)).toBe(sha256Fingerprint('after-rt-1'));
   });
 
+  it('writes no refusal down for a login signed in with here while the old one was being refused', async () => {
+    const s = scene(1);
+    const dir = s.dirs[0]!;
+    s.refuseAll();
+    s.onSent(() => writeFileSync(credentialPath(dir), JSON.stringify({ claudeAiOauth: { accessToken: 'at-new', refreshToken: 'rt-new' } })));
+    expect((await s.renew(dir)).status).toBe('not-needed');
+    expect(loginWasRejected(s.account.dir, s.ctx)).toBe(true);
+    expect(loginWasRejected(dir, s.ctx)).toBe(false);
+  });
+
   it('is not for a session holding another login than its account, nor for one replaced since the refusal', async () => {
     const s = scene(2);
     const [apart, replaced] = s.dirs as [string, string];

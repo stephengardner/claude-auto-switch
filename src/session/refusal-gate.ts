@@ -19,11 +19,12 @@ export interface RefusalGate {
    * milliseconds, while it may be about the login before the one Claude holds;
    * null when it says nothing about that one. Asked again after the wait, unless
    * a prompt or an answer has been seen since: what became of that turn says more.
+   * Nor once Claude is in another conversation, whose next turn says it anew.
    */
   loginWait?(at: number): number | null;
   /** Whether a prompt to carry on is under way, whose outcome a waiting refusal waits for too. */
   promptDue?(): boolean;
-  /** A turn was answered at `at`; told before a refusal read with it is handed on. */
+  /** A turn was answered at `at`; told once, before a refusal read with it is handed on. */
   answered?(at: number): void;
   /** Prompts were taken over UNANSWERED_MS, and neither an answer nor a refusal was seen. */
   unanswered?(): void;
@@ -36,6 +37,9 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
   if (!gate) return follower;
   let readable = false;
   let waiting: { text: string; at: number; until: number } | null = null;
+  let conversation: string | null = null;
+  /** The newest answer told of: a record written anew is read again from the start. */
+  let told = 0;
   let promptedSince: number | null = null;
   return {
     poll(id) {
@@ -44,7 +48,9 @@ export function gateRefusals(follower: RefusalFollower, gate: RefusalGate | unde
       const news = follower.poll(id);
       readable = news.readable;
       const { promptAt, answeredAt } = news;
-      if (answeredAt !== null) gate.answered?.(answeredAt);
+      if (answeredAt !== null && answeredAt > told) gate.answered?.((told = answeredAt));
+      if (id !== conversation) waiting = null;
+      conversation = id;
       if (promptAt !== null && promptAt - (promptedSince ??= promptAt) >= UNANSWERED_MS) gate.unanswered?.();
       if (answeredAt !== null || news.refusals.length > 0 || news.signedOut) promptedSince = null;
 

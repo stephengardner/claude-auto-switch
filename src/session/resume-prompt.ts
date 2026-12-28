@@ -37,6 +37,10 @@ export const RESUME_PROMPT_FILE = 'resume-prompt.txt';
 export const IN_PLACE_PROMPT =
   'The usage limit no longer applies. Continue where you stopped and retry anything it cut off. If nothing was cut off, say so in one line and wait.';
 
+/** The same after a turn refused for its login, mended where it is or left for another account's. */
+export const LOGIN_IN_PLACE_PROMPT =
+  'The login that was refused works again or has been replaced. Continue where you stopped and retry anything the refusal cut off. If nothing was cut off, say so in one line and wait.';
+
 /** Long enough for a real instruction, short enough to stay a sane argument. */
 export const RESUME_PROMPT_MAX_CHARS = 2000;
 

@@ -271,9 +271,10 @@ thing ccx does to a login, for example `idle-renewal`, `renewed-before-start`,
 `switchEvents` are the account moves, each with `at`, `kind`, `from`, `to` and
 `reason`. `kind` is `moved` (in place, no restart), `move-failed`,
 `move-waiting`, `move-asked`, `editor-moved`, `ran-out` or `started`; `reason`
-is `capacity`, `login-refused` (Claude was refused because the account's login no
-longer worked), `asked`, `proactive`, `follows-active`, `session-start`,
-`continued` or `unknown`; `from` and `to` are account names or null. A move
+is `capacity`, `login-refused` (moved in place after Claude was refused a
+turn for the account's login, which may still work), `asked`, `proactive`,
+`follows-active`, `session-start`, `continued` or `unknown`; `from` and `to`
+are account names or null. A move
 made early, by `ccx auto` or by a session itself, says `proactive` at each step;
 one asked for by a person says `asked`. The same move several times in a row is
 one, with `count`. A record from before 2.6.35 that wrote only words for a move

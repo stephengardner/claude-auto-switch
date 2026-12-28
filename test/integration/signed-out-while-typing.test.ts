@@ -30,12 +30,14 @@ import {
 const HOLD_MS = 2_500;
 
 function refusedAtTheKeyboard(
-  onAsked: (press: (text: string) => void) => void,
+  /** Called when the login is asked about; the answer waits for it. */
+  onAsked: (press: (text: string) => void) => unknown,
   verdict: SignedOutVerdict = { kind: 'move', finished: true },
   /** Set when the session turns out, at the move, to hold a login that works after all. */
   onMove: { keepsDraft?: true } = {},
   /** The refusal waits this long to be judged; `onWait` is called once it does. */
   wait: { ms: number; onWait: (press: (text: string) => void) => void } | null = null,
+  env: Record<string, string> = {},
 ): {
   log: () => Entry[];
   events: CarryOnEvent[];
@@ -57,6 +59,7 @@ function refusedAtTheKeyboard(
     FAKE_CLAUDE_IDLE_MS: '30000',
     FAKE_CLAUDE_REFUSE_AFTER_MS: '1500',
     FAKE_CLAUDE_REFUSE_AS: 'signed-out',
+    ...env,
   });
   const events: CarryOnEvent[] = [];
   const moves: Array<{ at: number; context: CapContext }> = [];
@@ -87,9 +90,9 @@ function refusedAtTheKeyboard(
           },
         }
       : {}),
-    verifySignedOut: () => {
-      onAsked(press);
-      return Promise.resolve(verdict);
+    verifySignedOut: async () => {
+      await onAsked(press);
+      return verdict;
     },
     onCapConfirmed: (_hit, context) => {
       moves.push({ at: Date.now(), context });
@@ -150,6 +153,40 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a login refused with somebod
     });
     expect((await claude.outcome).kind).toBe('ok');
     expect(claude.moves).toEqual([]);
+  });
+
+  it('is one too when they close it while the login is still being asked about', { timeout: 60_000 }, async () => {
+    const claude = refusedAtTheKeyboard((press) => {
+      press('never mind');
+      setTimeout(() => claude.end(), 300);
+      return new Promise((resolve) => setTimeout(resolve, 3_000));
+    });
+    expect((await claude.outcome).kind).toBe('ok');
+    expect(claude.moves).toEqual([]);
+  });
+
+  it('types nothing into a conversation that went on, and was answered, while the login was asked about', { timeout: 60_000 }, async () => {
+    const claude = refusedAtTheKeyboard(
+      (press) => {
+        press('never mind, do this\r');
+        // Asked about until ccx, which looks every 1.2 s, has had three looks at the answer.
+        return waitFor('their prompt', () => prompts(claude.log()), (sent) => sent.length === 1).then(
+          () => new Promise((resolve) => setTimeout(resolve, 4_500)),
+        );
+      },
+      { kind: 'working', account: 'A', carryOn: { prompt: PROMPT, canRelaunch: true } },
+      {},
+      null,
+      { FAKE_CLAUDE_REFUSE_ON: '' },
+    );
+    try {
+      await waitFor('the end of the prompt', () => claude.events, (events) => events.length > 0);
+      expect(claude.events).toEqual([expect.objectContaining({ kind: 'done', outcome: 'attended' })]);
+      expect(prompts(claude.log())).toHaveLength(1);
+    } finally {
+      claude.end();
+    }
+    expect((await claude.outcome).kind).toBe('ok');
   });
 
   it('leaves what they wrote while a refusal waited to be judged where it is, as when it is judged at once', { timeout: 60_000 }, async () => {

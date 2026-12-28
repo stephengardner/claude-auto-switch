@@ -54,6 +54,8 @@ export interface RecordWatch {
   poll(): WatchNews;
   /** When a prompt was last typed, by Claude's clock, among everything read; 0 before any. */
   promptAt(): number;
+  /** The same for the last answer to the main thread. */
+  answeredAt(): number;
   /**
    * `refusal` as the check takes it, for the Claude process `claudePid`. A
    * refusal held back is asked about later, when Claude may have moved to
@@ -67,6 +69,7 @@ export function createRecordWatch(options: RecordWatchOptions): RecordWatch {
   const follower = gateRefusals(createRefusalFollower(options.configDir, options.startsNew), options.gate);
   let conversation: string | null = null;
   let promptAt = 0;
+  let answeredAt = 0;
   if (options.resumes) {
     conversation = options.resumes;
     // The first look at a record that is there takes its end: this is that look.
@@ -85,9 +88,11 @@ export function createRecordWatch(options: RecordWatchOptions): RecordWatch {
       // Kept before the refusals are handed on: one that a prompt read with it
       // came before is judged against that prompt.
       if (news.promptAt !== null) promptAt = Math.max(promptAt, news.promptAt);
+      if (news.answeredAt !== null) answeredAt = Math.max(answeredAt, news.answeredAt);
       return { ...news, refusals: news.refusals.map((refusal) => ({ ...refusal, conversation })) };
     },
     promptAt: () => promptAt,
+    answeredAt: () => answeredAt,
     recorded: (refusal, claudePid) => ({
       refusal,
       launchedAt: options.launchedAt,

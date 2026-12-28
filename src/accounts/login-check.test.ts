@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { askAboutLogin, isOnHold, loginOnHold } from './login-check.js';
 import { credentialFileFingerprint, credentialPath } from './credential-vault.js';
+import { loginWasRejected } from './account-login.js';
 import { rememberDeadLogin } from '../usage/dead-login-store.js';
 import { sha256Fingerprint } from '../util/fingerprint.js';
 import type { LimitProbeResult } from '../usage/limit-probe.js';
@@ -134,6 +135,33 @@ describe('a login Claude was just refused with', () => {
     });
     expect(check).toEqual({ state: 'finished', detail: SIGNED_OUT, onHold: false });
     expect(asked).toEqual([sha256Fingerprint(login)]);
+  });
+
+  it('is renewed for the token it held then, not for one signed in with while its usage was being read', async () => {
+    const login = dir();
+    const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: path.join(login, 'home') } };
+    const check = await askAboutLogin(login, {
+      ctx,
+      // With no refresh token, so a refusal of its token would end it.
+      probe: async (file) => {
+        writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'signed-in-since', expiresAt: Date.now() + 3_600_000 } }));
+        return rateLimited;
+      },
+      refused: { expired: false },
+    });
+    expect(loginWasRejected(login, ctx)).toBe(false);
+    expect(check.state).toBe('unknown');
+  });
+
+  it('is not called finished for want of a refresh token when the refusal may be about the login before it', async () => {
+    for (const late of [true, false]) {
+      const login = dir();
+      writeFileSync(credentialPath(login), JSON.stringify({ claudeAiOauth: { accessToken: login } }));
+      const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: path.join(login, 'home') } };
+      const check = await askAboutLogin(login, { ctx, probe: read(rateLimited), refused: { expired: false, late } });
+      expect(check.state).toBe(late ? 'unknown' : 'finished');
+      expect(loginWasRejected(login, ctx)).toBe(!late);
+    }
   });
 });
 

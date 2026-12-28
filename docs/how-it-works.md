@@ -235,7 +235,8 @@ before the session's login was last renewed or replaced, or from the 35 seconds
 after that, which Claude may need to read the new login, waits until they are
 over. Then Anthropic is asked about the login the session holds. The event log
 has a line for each. A refusal that a prompt or an answer came after is not
-judged, whenever it is read: what became of that turn says more.
+judged, whenever it is read: what became of that turn says more. Nor is one left
+waiting in a conversation Claude is no longer in.
 
 Several rules keep this from costing a login. Sessions on one account are
 refused together, and a refresh token works once, so the login they share is

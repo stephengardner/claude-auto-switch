@@ -4,7 +4,7 @@ import { deadLoginReason } from '../usage/dead-login-store.js';
 import { probeUsage, readOauthToken, type LimitProbeResult } from '../usage/limit-probe.js';
 import { refreshCredentialIfExpired, type RefreshOutcome } from '../usage/oauth-refresh.js';
 import { sha256Fingerprint } from '../util/fingerprint.js';
-import { credentialFileFingerprint, credentialPath } from './credential-vault.js';
+import { credentialFileFingerprint, credentialFingerprint, credentialPath } from './credential-vault.js';
 import { isOnHold } from './on-hold.js';
 
 /**
@@ -45,9 +45,10 @@ export interface LoginCheckDeps {
    * for the token it holds whenever the usage read cannot say otherwise, and
    * without the usage read at all when Claude said the token had `expired`:
    * that endpoint is often rate limited, and only the token endpoint can say
-   * whether an expired token's login is finished.
+   * whether an expired token's login is finished. `late`: the refusal may be
+   * about the login before this one, so by itself it ends none.
    */
-  refused?: { expired: boolean };
+  refused?: { expired: boolean; late?: boolean };
 }
 
 /** Ask about the login stored in `dir` (a profile, or a session's own copy). */
@@ -58,6 +59,9 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
     ((accountDir: string, rejected: string) =>
       refreshCredentialIfExpired(accountDir, { renewRejected: rejected, ...(deps.ctx ? { ctx: deps.ctx } : {}) }));
 
+  // Read before anything is asked: one signed in with meanwhile was not refused.
+  const held = deps.refused ? readOauthToken(credentialPath(dir)) : null;
+  const heldToken = held && sha256Fingerprint(held);
   let rejected: { message: string; token: string } | null = null;
   if (!deps.refused?.expired) {
     let read: LimitProbeResult | null = null;
@@ -73,9 +77,12 @@ export async function askAboutLogin(dir: string, deps: LoginCheckDeps & { ctx?: 
     else if (!deps.refused) return { state: 'unknown', detail: unread };
   }
   if (rejected === null) {
-    const held = readOauthToken(credentialPath(dir));
-    if (!held) return { state: 'unknown', detail: 'it holds no access token to renew' };
-    rejected = { message: 'Claude was refused with this login', token: sha256Fingerprint(held) };
+    if (!heldToken) return { state: 'unknown', detail: 'it holds no access token to renew' };
+    // With no refresh token there is nothing to ask the token endpoint, and the refusal alone would decide.
+    if (deps.refused?.late && credentialFingerprint(dir) === heldToken) {
+      return { state: 'unknown', detail: 'it has no refresh token, and the refusal may be about the login before it' };
+    }
+    rejected = { message: 'Claude was refused with this login', token: heldToken };
   }
 
   let renewal: RefreshOutcome;

@@ -490,6 +490,15 @@ describe('a turn refused because the login no longer works', () => {
     mkdirSync(path.dirname(record), { recursive: true });
     writeFileSync(record, line(signedOut('from a subagent', { isSidechain: true })));
     expect(follow.poll(ID).signedOut).toEqual({ text: 'from a subagent', at: null });
+
+    // Read in one look, a subagent's older one does not stand in for the main thread's.
+    const at = (second: number) => ({ timestamp: new Date(second * 1_000).toISOString() });
+    appendFileSync(file, line(signedOut('the main thread, later', at(30))));
+    appendFileSync(record, line(signedOut('a subagent, before', { isSidechain: true, ...at(10) })));
+    expect(follow.poll(ID).signedOut).toEqual({ text: 'the main thread, later', at: 30_000 });
+    appendFileSync(file, line(signedOut('the main thread, before', at(40))));
+    appendFileSync(record, line(signedOut('a subagent, later', { isSidechain: true, ...at(50) })));
+    expect(follow.poll(ID).signedOut?.at).toBe(50_000);
   });
 
   it('is not news when a resumed conversation met it before', () => {

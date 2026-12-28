@@ -24,6 +24,7 @@ function view(now: number, over: Partial<CarryOnView> = {}): CarryOnView {
     lastKeyAt: 0,
     endedOnEnter: false,
     promptAt: 0,
+    answeredAt: 0,
     readsPastes: true,
     subagentWroteAt: 0,
     limitMenuOpen: false,
@@ -66,6 +67,18 @@ describe('when a carry-on prompt may be typed into a live session', () => {
     // A prompt they sent since, which was refused as well, is carried on from.
     const sent = { lastKeyAt: REFUSED + 1_000, endedOnEnter: true, promptAt: REFUSED + 1_001 };
     expect(carryOn({ refusedAt: REFUSED }).step(view(READY, sent))).toEqual({ do: 'type' });
+  });
+
+  it('is not due any more once a turn was answered after the one refused for its login', () => {
+    const REFUSED = MOVED - 3_000;
+    const c = carryOn({ refusedAt: REFUSED });
+    expect(c.step(view(READY, { answeredAt: REFUSED + 1 }))).toMatchObject({ do: 'done', outcome: 'attended' });
+    expect(carryOn({ refusedAt: REFUSED }).step(view(READY, { answeredAt: REFUSED - 1 }))).toEqual({ do: 'type' });
+    // Refused once more, its own first step answered before that: due again.
+    const again = carryOn({ refusedAt: REFUSED });
+    again.typed(READY);
+    again.refused(READY + 100, READY + 1);
+    expect(again.step(view(READY + 100 + T.pickupMs, { answeredAt: READY + 50, promptAt: READY + 1 }))).toEqual({ do: 'type' });
   });
 
   it('types only into a program that reads a marked paste as text', () => {

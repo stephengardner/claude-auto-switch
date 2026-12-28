@@ -83,7 +83,7 @@ describe('holding refused turns back', () => {
       follower,
       { held: () => false, ignores: () => false, loginWait: waits, answered: (at) => told.push(at), unanswered: () => told.push(-1), ...(promptDue ? { promptDue } : {}) },
     );
-    return { look: (news: Partial<RecordNews> = {}) => ((next = news), gated.poll('id').signedOut), told };
+    return { look: (news: Partial<RecordNews> = {}, id = 'id') => ((next = news), gated.poll(id).signedOut), told };
   };
   const out = (at: number | null) => ({ text: 'Login expired', at });
   afterEach(() => vi.useRealTimers());
@@ -136,6 +136,25 @@ describe('holding refused turns back', () => {
     // Nor does it come up at a later look.
     expect(look()).toBeNull();
     expect(look({ signedOut: out(8), promptAt: 6, answeredAt: 7 })).toEqual(out(8));
+  });
+
+  it('lets a refused login that waits go once Claude is in another conversation', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    const { look } = withLogin((at) => (Date.now() < 15_000 ? 15_000 - at : 0));
+    expect(look({ signedOut: out(10_000) })).toBeNull();
+    vi.setSystemTime(20_000);
+    expect(look({}, 'another')).toBeNull();
+    expect(look({}, 'id')).toBeNull();
+  });
+
+  it('tells of an answer once, though the record it is in is read again from the start', () => {
+    const { look, told } = withLogin(() => 0);
+    look({ answeredAt: 20 });
+    expect(look({ signedOut: out(30) })).toEqual(out(30));
+    look({ answeredAt: 20, signedOut: out(30) });
+    expect(told).toEqual([20]);
+    look({ answeredAt: 40 });
+    expect(told).toEqual([20, 40]);
   });
 
   it('judges a refused login once, though the record is written anew, shorter, with the answer after it', () => {

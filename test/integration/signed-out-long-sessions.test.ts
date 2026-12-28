@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../../src/commands/run.js';
 import { hasWorkingLogin } from '../../src/accounts/account-login.js';
@@ -8,6 +8,7 @@ import { saveConfig } from '../../src/config/config.js';
 import { configHome } from '../../src/config/paths.js';
 import { readEventRecords } from '../../src/events/log.js';
 import { markCapped, updateLedger } from '../../src/ledger/ledger.js';
+import { LOGIN_IN_PLACE_PROMPT } from '../../src/session/resume-prompt.js';
 import { sessionDirFor } from '../../src/session/session-dir.js';
 import { writeSwitchRequest } from '../../src/state/switch-request.js';
 import type { CliContext } from '../../src/context.js';
@@ -53,7 +54,15 @@ const write = (context: CliContext, entry: Record<string, unknown>, minutesAgo: 
 };
 
 describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their login over a long session', () => {
-  afterEach(forgetTheFake);
+  /**
+   * What ends each session a test started. One a failed test leaves running
+   * starts its next Claude in the test after it, and is counted there.
+   */
+  const started: Array<() => Promise<unknown>> = [];
+  afterEach(async () => {
+    await Promise.allSettled(started.splice(0).map((end) => end()));
+    forgetTheFake();
+  }, 60_000);
 
   /** A session on A that refuses a turn whenever `refuse` is called, and runs until `end` is. */
   const open = async (
@@ -83,16 +92,14 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
       over,
     );
     const running = runCommand(session.context, []);
+    const end = (): Promise<number> => {
+      writeFileSync(path.join(dir, 'end-now'), '');
+      return running;
+    };
+    started.push(end);
     await waitFor('the launch', session.log, (log) => launches(log).length === 1);
     await new Promise((resolve) => setTimeout(resolve, 1_500));
-    return {
-      ...session,
-      refuse: () => writeFileSync(path.join(dir, 'refuse-now'), ''),
-      end: () => {
-        writeFileSync(path.join(dir, 'end-now'), '');
-        return running;
-      },
-    };
+    return { ...session, refuse: () => writeFileSync(path.join(dir, 'refuse-now'), ''), end };
   };
   /**
    * The `count`th answer, in the record: the fake's log has a prompt once it is
@@ -121,6 +128,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     expect(outcomes(s.context)).toEqual(['renewed', 'finished']);
     expect(moves(s.context)).toEqual([['B', 'A']]);
     expect(answered(s.log()).map((p) => p.marker)).toEqual(['A', 'A']);
+    // Told what is true of a refused login, whether it was mended or left.
+    expect(prompts(s.log()).map((p) => p.text)).toEqual([LOGIN_IN_PLACE_PROMPT, LOGIN_IN_PLACE_PROMPT]);
     expect(launches(s.log())).toHaveLength(1);
   });
 
@@ -257,19 +266,29 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     expect(launches(s.log())).toHaveLength(1);
   });
 
+  /** B runs out of room, as Claude records it. */
+  const noRoom = (context: CliContext): void => {
+    const message = { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No room for now.' }] };
+    write(context, { type: 'assistant', isApiErrorMessage: true, error: 'rate_limi' + 't', apiErrorStatus: 429, message }, 0);
+  };
+
+  /**
+   * With no pause after a move (20 s in real use), so ccx acts on the refusal
+   * whenever it next looks. That such a pause holds one back is not covered
+   * here, but by the test after this one.
+   */
   it('goes back in place to the account refused before when the one after it runs out before it answers', { timeout: 60_000 }, async () => {
     const s = await open(
       'out-of-room',
       ['A', 'B'],
       loginServer(),
       { FAKE_CLAUDE_REFUSE_ON: 'A' },
-      { carryOn: { ...QUICK, pickupMs: 2_500 }, verifyCap: () => Promise.resolve(('limi' + 'ted') as 'allowed') },
+      { refuteBackoffMs: 0, carryOn: { ...QUICK, pickupMs: 2_500 }, verifyCap: () => Promise.resolve(('limi' + 'ted') as 'allowed') },
     );
     // Renewed, and refused again with what that brought: it may work, and Claude is not served with it.
     s.refuse();
     await waitFor('the move', () => moves(s.context), (made) => made.length === 1);
-    const message = { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No room for now.' }] };
-    write(s.context, { type: 'assistant', isApiErrorMessage: true, error: 'rate_limi' + 't', apiErrorStatus: 429, message }, 0);
+    noRoom(s.context);
     await waitFor('the way back', () => moves(s.context), (made) => made.length === 2);
 
     expect(await s.end()).toBe(0);
@@ -278,6 +297,77 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
       ['B', 'A'],
     ]);
     expect(launches(s.log())).toHaveLength(1);
+  });
+
+  it('puts a usage refusal read in the pause after a move aside, and asks about it when Claude ends', { timeout: 60_000 }, async () => {
+    let asked = 0;
+    const server = loginServer();
+    server.cutOff('A');
+    const s = await open(
+      'put-aside',
+      ['A', 'B'],
+      server,
+      {},
+      {
+        // Neither the pause nor the wait before the prompt is over before the test is.
+        refuteBackoffMs: 120_000,
+        carryOn: { ...QUICK, pickupMs: 120_000 },
+        verifyCap: () => {
+          asked += 1;
+          return Promise.resolve(('limi' + 'ted') as 'allowed');
+        },
+      },
+    );
+    s.refuse();
+    await waitFor('the move', () => moves(s.context), (made) => made.length === 1);
+    noRoom(s.context);
+    const read = (): number => eventsOf(s.context, 'carry-on').filter((e) => /refused again/.test(e.msg)).length;
+    await waitFor('ccx to have read it', read, (n) => n === 1);
+    expect(asked).toBe(0);
+
+    expect(await s.end()).toBe(0);
+    expect(asked).toBe(1);
+    expect(moves(s.context)).toEqual([['A', 'B']]);
+    expect(launches(s.log()).map((l) => l.marker)).toEqual(['A', 'A']);
+  });
+
+  it('renews nothing of the account it has moved to when the usage read of the one it left answers at last', { timeout: 60_000 }, async () => {
+    const server = loginServer();
+    /** The usage read of the session's own login, which gets no answer until the test gives it one. */
+    let answer: (() => void) | null = null;
+    const own = path.sep + 'sessions' + path.sep;
+    const s = await open('late-read', ['A', 'B'], server, { FAKE_CLAUDE_SIGNED_OUT_SAYS: 'Please run /login' }, {
+      loginProbe: (file) =>
+        answer === null && file.includes(own)
+          ? new Promise((resolve) => (answer = () => resolve({ verdict: 'unknown', detail: 'status 429' })))
+          : server.loginProbe(file),
+    });
+    s.refuse();
+    await answers(s, 1);
+    expect(moves(s.context)).toEqual([['A', 'B']]);
+    answer!();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+    expect(server.renewals).toEqual([]);
+    expect(loginIn(sessionDirFor(process.pid, s.context.ctx)).claudeAiOauth.refreshToken).toBe('r-B');
+    expect(await s.end()).toBe(0);
+    expect(hasWorkingLogin(s.dirs.B!, s.context.ctx)).toBe(true);
+  });
+
+  it('does not call an account signed out when neither its login nor the session\'s can be read after the refusal', { timeout: 60_000 }, async () => {
+    let folders: string[] = [];
+    const server = loginServer({
+      onRenewal: () => folders.forEach((dir) => rmSync(path.join(dir, '.credentials.json'), { force: true })),
+    });
+    const s = await open('unread', ['A', 'B'], server);
+    folders = [s.dirs.A!, sessionDirFor(process.pid, s.context.ctx)];
+    server.signOut('A');
+    s.refuse();
+    await answers(s, 1);
+
+    expect(await s.end()).toBe(0);
+    expect(outcomes(s.context)).toEqual(['unknown']);
+    expect(moves(s.context)).toEqual([['A', 'B']]);
   });
 
   it('says again that a session stays where it is when that happens again after a turn was answered', { timeout: 60_000 }, async () => {
@@ -367,14 +457,17 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     const prompt = (minutesAgo: number): void =>
       write(s.context, { type: 'user', origin: { kind: 'human' }, message: { role: 'user', content: 'go on' } }, minutesAgo);
     const said = (): number => readEventRecords(configHome(s.context.ctx)).filter((e) => e.kind === 'record-unread').length;
-    prompt(100);
-    prompt(80);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-    expect(said()).toBe(0);
-    prompt(60);
-    prompt(20);
-    prompt(0);
-    await waitFor('the line', said, (n) => n > 0);
+    // One after another, the oldest first, until the line comes: it is counted
+    // from the first look, and nothing outside says when ccx has looked.
+    let minutesAgo = 100;
+    const next = (): number => {
+      minutesAgo -= 0.25;
+      prompt(minutesAgo);
+      return said();
+    };
+    await waitFor('the line', next, (n) => n > 0);
+    // Not before half an hour of them.
+    expect(minutesAgo).toBeLessThanOrEqual(70);
     prompt(0);
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     expect(await s.end()).toBe(0);
@@ -391,6 +484,7 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     );
     const lock = path.join(dirs.A!, '.oauth_refresh.lock');
     const running = runCommand(context, []);
+    started.push(() => running);
     await waitFor('the launch', log, (l) => launches(l).length === 1);
     // Its Claude renewed the login, which only the session holds now.
     signIn(sessionDirFor(process.pid, context.ctx), 'A', { login: 'A7', hours: 9 });
@@ -405,6 +499,16 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('turns refused for their logi
     expect(await running).toBe(0);
     expect(launches(log()).map((l) => l.marker)).toEqual(['A']);
     expect(loginIn(dirs.A!).claudeAiOauth.refreshToken).toBe('r-A7');
+  });
+
+  it('saves the login its Claude renewed, though the refresh token stayed the same', { timeout: 60_000 }, async () => {
+    const s = await open('same-refresh', ['A'], loginServer());
+    const dir = sessionDirFor(process.pid, s.context.ctx);
+    const login = loginIn(dir);
+    const renewed = { ...login.claudeAiOauth, accessToken: 'a-newer', expiresAt: Date.now() + 9 * 3_600_000 };
+    writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ ...login, claudeAiOauth: renewed }));
+    expect(await s.end()).toBe(0);
+    expect(loginIn(s.dirs.A!).claudeAiOauth).toEqual(renewed);
   });
 
   it('writes nothing over its account at the end when the account holds that very login', { timeout: 60_000 }, async () => {

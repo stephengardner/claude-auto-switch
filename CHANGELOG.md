@@ -76,9 +76,9 @@ semantic versioning.
 
 ### Changed
 
-- `ccx history --json` gives `login-refused` as the reason of a move made
-  because Claude was refused for its login, and has two new reasons for logins,
-  `renewed-after-refusal` and `stored-login-kept`.
+- `ccx history --json` gives `login-refused` as the reason of a move made in
+  place because Claude was refused for its login, and has two new reasons for
+  logins, `renewed-after-refusal` and `stored-login-kept`.
 
 ## [2.6.35]
 

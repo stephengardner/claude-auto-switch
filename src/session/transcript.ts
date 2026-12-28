@@ -67,6 +67,9 @@ const timeOf = (e: Entry): number | null => {
   return Number.isFinite(at) ? at : null;
 };
 const later = (a: number | null, b: number | null): number | null => (a === null || (b !== null && b > a) ? b : a);
+/** The later of two refused logins; one that does not say when counts as just now. */
+const laterRefusal = (a: LoginRefusal | null, b: LoginRefusal | null): LoginRefusal | null =>
+  a && (!b || (a.at ?? Infinity) > (b.at ?? Infinity)) ? a : b;
 /** What Claude showed for it. */
 const textOf = (e: Entry): string =>
   (Array.isArray(e.message?.content) ? (e.message.content as Array<{ text?: unknown } | null>) : [])
@@ -410,7 +413,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           const entry = parsed(line);
           const refusal = refusalIn(entry);
           if (refusal) refusals.push(refusal);
-          signedOut = signedOutIn(entry) ?? signedOut;
+          signedOut = laterRefusal(signedOut, signedOutIn(entry));
         } else if (line.includes('"kind":"human"')) {
           promptAt = later(promptAt, promptAtIn(parsed(line)));
         } else if (line.includes('"type":"assistant"')) {
@@ -434,7 +437,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           const refusal = refusalIn(entry);
           // The file is a subagent's, whatever the entry says of itself.
           if (refusal) refusals.push({ ...refusal, sidechain: true });
-          signedOut = signedOutIn(entry) ?? signedOut;
+          signedOut = laterRefusal(signedOut, signedOutIn(entry));
         }
       }
       return { readable: true, refusals, promptAt, answeredAt, subagentsWrote, signedOut };
