@@ -192,11 +192,37 @@ names an account with one waiting.
 expiry: signed out at claude.ai, or the account put on hold. ccx asks Anthropic
 rather than trusting the expiry. A token the usage endpoint turns away is
 renewed at once (never one a session or your editor may be using), and when the
-token endpoint refuses that, the account leaves rotation. A session start asks
-first, and a "Please run /login" inside a running session is checked the same
-way; when the login really is finished, the session moves to the next account
-and carries on. An account Anthropic put on hold shows as `on hold`, since
-signing in again does not bring it back.
+token endpoint refuses that, the account leaves rotation. A login saved with no
+refresh token cannot be renewed at all, so it leaves rotation the same way once
+its access token has expired or been turned away. A session start asks
+first. A "Please run /login" inside a running session is decided within one
+check of a few seconds: the account's newer stored login is carried in when
+there is one, and otherwise the login Claude was refused with is renewed,
+straight at the token endpoint when Claude said the token expired, since the
+usage endpoint is often rate limited. When that works, Claude reads its login
+again and the carry-on prompt is typed, so the session carries on where it is.
+When the token endpoint refuses it, the account leaves rotation and the session
+moves in place to another account, as for a limit (below). When nothing can be
+learned in time, the session moves all the same, the account stays in rotation,
+and its login is asked about again a few minutes later. Until it has answered,
+no session that left it goes back to it for want of an answer about another:
+with no other account to go to, the session stays where it is, and is not told
+to carry on. Each outcome is in the event log. An account Anthropic put on hold
+shows as `on hold`, since signing in again does not bring it back.
+
+Several rules keep this from costing a login. Sessions on one account are
+refused together, and a refresh token works once, so the login they share is
+renewed in the account's folder, under its lock, and whoever comes second takes
+up what the first brought back. A copy the token endpoint refused, or one older
+than what the account holds, is never saved over the account's login, and a
+stored login known to be refused is never carried into a session. A login
+signed in with while the check ran is left alone, and the session stays on it.
+A renewal that answers late is saved for its own account: ccx puts no other
+login into that session's folder, and does not end, until it is.
+
+A move for a refused login waits for whoever is at the keyboard: while there is
+text in the input box they have not sent, or a dialog open, and they pressed a
+key within the last minute. Closing Claude then closes it.
 
 **Moving.** A refused turn has already ended, so the session needs another
 account and to be told to carry on. ccx replaces the login under the running

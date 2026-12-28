@@ -187,7 +187,7 @@ export function renewingTokenEndpoint(options: { delayMs?: number } = {}): () =>
 }
 
 /** A stand-in for the person's keyboard: what `press` is given reaches Claude as typed. */
-function keyboard(): { input: TerminalInput; press: (text: string) => void } {
+export function keyboard(): { input: TerminalInput; press: (text: string) => void } {
   let target: ((text: string) => void) | null = null;
   return {
     input: {

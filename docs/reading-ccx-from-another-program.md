@@ -264,14 +264,15 @@ the account carries now (`{ schemaVersion, account, tags }`, or `account`,
 Each of `credentialEvents` has a `reason`, why it happened, as a value: the
 `detail` beside it is a sentence for a person and may be reworded. One per
 thing ccx does to a login, for example `idle-renewal`, `renewed-before-start`,
-`carried-shared-login`, `on-hold`, `renewal-refused`, `no-login`,
-`renewal-unavailable`, `session-using-it` or `saved-cut-short`; `unknown` for a
-record ccx cannot place.
+`renewed-after-refusal`, `carried-shared-login`, `on-hold`, `renewal-refused`,
+`no-login`, `renewal-unavailable`, `session-using-it`, `stored-login-kept` or
+`saved-cut-short`; `unknown` for a record ccx cannot place.
 
 `switchEvents` are the account moves, each with `at`, `kind`, `from`, `to` and
 `reason`. `kind` is `moved` (in place, no restart), `move-failed`,
 `move-waiting`, `move-asked`, `editor-moved`, `ran-out` or `started`; `reason`
-is `capacity`, `asked`, `proactive`, `follows-active`, `session-start`,
+is `capacity`, `login-refused` (Claude was refused because the account's login no
+longer worked), `asked`, `proactive`, `follows-active`, `session-start`,
 `continued` or `unknown`; `from` and `to` are account names or null. A move
 made early, by `ccx auto` or by a session itself, says `proactive` at each step;
 one asked for by a person says `asked`. The same move several times in a row is

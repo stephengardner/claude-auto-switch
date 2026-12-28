@@ -215,6 +215,7 @@ describe('why a credential event happened', () => {
     expect([...CREDENTIAL_EVENT_REASONS]).toEqual([
       'idle-renewal',
       'renewed-before-start',
+      'renewed-after-refusal',
       'carried-shared-login',
       'carried-into-session',
       'adopted-from-session',
@@ -228,6 +229,7 @@ describe('why a credential event happened', () => {
       'session-using-it',
       'editor-may-be-using-it',
       'editor-copy-unconfirmed',
+      'stored-login-kept',
       'saved-cut-short',
       'session-had-no-login',
       'unknown',

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { decideSaveBack, savesOnLeaving } from './save-back.js';
+import { decideSaveBack, saveWouldLoseLogin, savesOnLeaving } from './save-back.js';
 
 const base = {
   sessionEmail: null as string | null,
@@ -167,5 +167,38 @@ describe('savesOnLeaving', () => {
     // A copy that cannot be dated is never taken for the newer one.
     expect(savesOnLeaving({ temporary: true }, () => 0, () => 0)).toBe(false);
     expect(savesOnLeaving({ temporary: true }, () => 0, () => 1_000)).toBe(false);
+  });
+});
+
+describe('saveWouldLoseLogin', () => {
+  const copies = {
+    sessionRefused: false,
+    sameLineage: false,
+    storedRefused: false,
+    sessionExpiresAt: 2_000,
+    storedExpiresAt: 1_000,
+  };
+
+  it('lets a renewal this session made go home', () => {
+    expect(saveWouldLoseLogin(copies)).toBeNull();
+  });
+
+  it('never writes a copy the token endpoint refused over what the account holds', () => {
+    expect(saveWouldLoseLogin({ ...copies, sessionRefused: true })).toMatch(/refused this session's copy/);
+    // Not over the same login either: it is written down as refused by the
+    // text of its file, and another text would bring the account back.
+    expect(saveWouldLoseLogin({ ...copies, sessionRefused: true, sameLineage: true })).not.toBeNull();
+  });
+
+  it('never writes an older copy over a login renewed or signed in elsewhere meanwhile', () => {
+    expect(saveWouldLoseLogin({ ...copies, storedExpiresAt: 3_000 })).toMatch(/newer/);
+  });
+
+  it('writes over a stored login known to be refused, however long that says it has', () => {
+    expect(saveWouldLoseLogin({ ...copies, storedExpiresAt: 3_000, storedRefused: true })).toBeNull();
+  });
+
+  it('does not take a copy with no expiry of its own for an older one', () => {
+    expect(saveWouldLoseLogin({ ...copies, sessionExpiresAt: 0 })).toBeNull();
   });
 });

@@ -9,12 +9,15 @@ import {
   usableLoginText,
 } from './credential-vault.js';
 import { loginExpiresAt } from '../usage/token-expiry.js';
+import { loginIsKnownDead } from '../usage/dead-login-store.js';
+import { sha256Fingerprint } from '../util/fingerprint.js';
 import { CREDENTIALS_LOCK_DIR, lockDirSteps } from '../claude/locks.js';
 import { copyCredentialSteps, readCredentialSteps } from './credential-storage.js';
 import { keychainBlocking, keychainOnTimers, type KeychainIo } from './keychain-view.js';
 import { runBlocking, runOnTimers, type Steps } from '../util/steps.js';
 import { logCredentialEvent } from '../accounts/credential-log.js';
 import { liveLeases } from '../session/lease.js';
+import { saveWouldLoseLogin } from './save-back.js';
 import type { PathCtx } from '../config/paths.js';
 
 /**
@@ -75,6 +78,13 @@ export interface PullEvidence {
   /** When each side's access token expires; 0 when unknown. */
   sessionExpiresAt: number;
   profileExpiresAt: number;
+  /**
+   * The token endpoint has just refused the session's copy, so how long its
+   * stored expiry says it has left means nothing.
+   */
+  sessionRefused?: boolean;
+  /** The token endpoint has refused the profile's, however long it says it has left. */
+  profileRefused?: boolean;
 }
 
 /**
@@ -83,12 +93,14 @@ export interface PullEvidence {
  * Pure, so every branch is testable. The expensive mistakes each get a rule:
  * overwriting a live session that became a different account would hijack a
  * running Claude (identity rule); overwriting a session whose copy is NEWER
- * would un-renew it (freshness rule); doing nothing when the session's lineage
- * is retired is the /login bug this file exists to end.
+ * would un-renew it (freshness rule); giving a session a login already known
+ * finished would end one that may still work (refused rule); doing nothing when
+ * the session's lineage is retired is the /login bug this file exists to end.
  */
 export function decidePull(e: PullEvidence): PullDecision {
   if (!e.profileUsable) return { pull: false, reason: 'the profile has no usable login to give' };
   if (e.sameLineage) return { pull: false, reason: 'both copies are the same login already' };
+  if (e.profileRefused) return { pull: false, reason: 'the token endpoint has refused the stored login' };
   if (e.sessionUsable && e.sessionEmail && e.accountEmail) {
     if (e.sessionEmail.trim().toLowerCase() !== e.accountEmail.trim().toLowerCase()) {
       return {
@@ -99,6 +111,9 @@ export function decidePull(e: PullEvidence): PullDecision {
   }
   if (!e.sessionUsable) {
     return { pull: true, reason: 'the session has no working login; the profile does' };
+  }
+  if (e.sessionRefused) {
+    return { pull: true, reason: "the token endpoint refused the session's copy; the profile holds another login" };
   }
   if (e.profileExpiresAt > e.sessionExpiresAt) {
     return {
@@ -128,7 +143,7 @@ type SnapshotOutcome<T> = { ok: true; value: T } | { ok: false; reason: 'busy' |
  * Try-only: a busy source lock means a refresh is mid-write, which is exactly
  * when to come back later rather than wait.
  */
-function* sourceSnapshotSteps<T>(
+export function* sourceSnapshotSteps<T>(
   sourceDir: string,
   use: (snapshot: string) => Steps<T>,
   io: KeychainIo,
@@ -168,7 +183,7 @@ export function pullProfileIntoSession(
 ): PullResult {
   // Cheap pre-check outside the lock: same lineage is the overwhelmingly
   // common case and needs no lock to detect. Re-checked inside.
-  if (readPullEvidence(account, sessionDir).sameLineage) return 'skipped';
+  if (readPullEvidence(account, sessionDir, ctx).sameLineage) return 'skipped';
   return runBlocking(pullSteps(account, sessionDir, ctx, keychainBlocking));
 }
 
@@ -176,22 +191,35 @@ export function pullProfileIntoSession(
  * pullProfileIntoSession for a running session: the pre-check reads the
  * Keychain as the session last read it, and what is done under the lock reads
  * and writes it on timers.
+ *
+ * `refused`: the fingerprint (credentialFingerprint) of a session copy the token
+ * endpoint has just refused, which the profile's login then replaces however
+ * long that copy says it has left. That copy and no other: a login that took
+ * its place meanwhile, as when the person signed in again, was never refused.
  */
 export async function pullProfileIntoSessionAsync(
   account: SyncAccount,
   sessionDir: string,
   ctx: PathCtx = {},
+  options: { refused?: string | null } = {},
 ): Promise<PullResult> {
-  if (readPullEvidence(account, sessionDir).sameLineage) return 'skipped';
-  return runOnTimers(pullSteps(account, sessionDir, ctx, keychainOnTimers));
+  if (readPullEvidence(account, sessionDir, ctx).sameLineage) return 'skipped';
+  return runOnTimers(pullSteps(account, sessionDir, ctx, keychainOnTimers, options.refused ?? null));
 }
 
-function* pullSteps(account: SyncAccount, sessionDir: string, ctx: PathCtx, io: KeychainIo): Steps<PullResult> {
+function* pullSteps(
+  account: SyncAccount,
+  sessionDir: string,
+  ctx: PathCtx,
+  io: KeychainIo,
+  refused: string | null = null,
+): Steps<PullResult> {
   const lock = yield* lockDirSteps(path.join(sessionDir, CREDENTIALS_LOCK_DIR), { waitMs: 0 });
   if (!lock.held) return 'busy';
   try {
-    const evidence = yield* readPullEvidenceSteps(account, sessionDir, io);
-    const decision = decidePull(evidence);
+    const { sessionPrint, ...evidence } = yield* readPullEvidenceSteps(account, sessionDir, ctx, io);
+    const sessionRefused = refused !== null && sessionPrint === refused;
+    const decision = decidePull({ ...evidence, sessionRefused });
     if (!decision.pull) return 'skipped';
     // From a snapshot taken under the PROFILE's own lock, so a refresh that is
     // mid-write when we look can never be half-copied into a running session.
@@ -207,9 +235,10 @@ function* pullSteps(account: SyncAccount, sessionDir: string, ctx: PathCtx, io: 
         account: account.name,
         kind: 'installed',
         reason: 'carried-into-session',
-        detail:
-          'the stored login was renewed elsewhere; carried into this running session ' +
-          'so its next refresh cannot die on the retired one',
+        detail: sessionRefused
+          ? "the token endpoint refused this running session's copy, so the account's stored login was carried into it"
+          : 'the stored login was renewed elsewhere; carried into this running session ' +
+            'so its next refresh cannot die on the retired one',
       },
       ctx,
     );
@@ -219,25 +248,58 @@ function* pullSteps(account: SyncAccount, sessionDir: string, ctx: PathCtx, io: 
   }
 }
 
-function readPullEvidence(account: SyncAccount, sessionDir: string): PullEvidence {
-  return runBlocking(readPullEvidenceSteps(account, sessionDir, keychainBlocking));
+function readPullEvidence(account: SyncAccount, sessionDir: string, ctx: PathCtx): PullEvidence {
+  return runBlocking(readPullEvidenceSteps(account, sessionDir, ctx, keychainBlocking));
 }
 
 /** Each side's login read once, and judged as credentialFingerprint, isUsableCredential and readExpiresAt would. */
-function* readPullEvidenceSteps(account: SyncAccount, sessionDir: string, io: KeychainIo): Steps<PullEvidence> {
+function* readPullEvidenceSteps(
+  account: SyncAccount,
+  sessionDir: string,
+  ctx: PathCtx,
+  io: KeychainIo,
+): Steps<PullEvidence & { sessionPrint: string | null }> {
   const session = yield* loginOrNull(credentialPath(sessionDir), io);
   const profile = yield* loginOrNull(credentialPath(account.dir), io);
   const sessionPrint = session === null ? null : loginTextFingerprint(session);
   const profilePrint = profile === null ? null : loginTextFingerprint(profile);
+  const sameLineage = sessionPrint !== null && sessionPrint === profilePrint;
   return {
+    sessionPrint,
     sessionUsable: session !== null && usableLoginText(session),
     profileUsable: profile !== null && usableLoginText(profile),
-    sameLineage: sessionPrint !== null && sessionPrint === profilePrint,
+    sameLineage,
+    // Looked up only when it can matter: this runs every few seconds, and the
+    // two copies are nearly always the same login. As loginWasRejected.
+    profileRefused: !sameLineage && profile !== null && loginIsKnownDead(sha256Fingerprint(profile), ctx),
     sessionEmail: sessionIdentityEmail(sessionDir),
     accountEmail: account.email ?? null,
     sessionExpiresAt: session === null ? 0 : loginExpiresAt(session),
     profileExpiresAt: profile === null ? 0 : loginExpiresAt(profile),
   };
+}
+
+/**
+ * Why `sessionDir`'s copy may not be written over the login `account` holds
+ * now (save-back's saveWouldLoseLogin), or null when it may.
+ */
+export function* savingWouldLoseSteps(
+  account: SyncAccount,
+  sessionDir: string,
+  ctx: PathCtx,
+  io: KeychainIo,
+): Steps<string | null> {
+  const session = yield* loginOrNull(credentialPath(sessionDir), io);
+  const { sameLineage, profileUsable, profileRefused, sessionExpiresAt, profileExpiresAt } =
+    yield* readPullEvidenceSteps(account, sessionDir, ctx, io);
+  if (!profileUsable) return null;
+  return saveWouldLoseLogin({
+    sessionRefused: session !== null && loginIsKnownDead(sha256Fingerprint(session), ctx),
+    sameLineage,
+    storedRefused: profileRefused === true,
+    sessionExpiresAt,
+    storedExpiresAt: profileExpiresAt,
+  });
 }
 
 function* loginOrNull(file: string, io: KeychainIo): Steps<string | null> {
@@ -255,8 +317,10 @@ export interface RecoverResult {
 }
 
 /**
- * A profile whose login is dead, while a live session of the same account runs
- * on a working one: adopt the session's copy instead of demanding a sign-in.
+ * A profile whose login is dead, while a live session of the same account holds
+ * a login of its own: adopt the session's copy instead of demanding a sign-in.
+ * Nothing here asks Anthropic whether that copy works, and an idle session's
+ * can be as dead as the profile's, so the caller asks, and says how it went.
  *
  * Only on positive identity: the lease says which account the session is FOR,
  * but leases have lied before (a contaminated session carried another account's
@@ -294,8 +358,8 @@ export function recoverLoginFromLiveSession(
         kind: 'installed',
         reason: 'adopted-from-session',
         detail:
-          `the stored login was dead, but the live session (pid ${lease.pid}) holds a working ` +
-          'one for this account; adopted it instead of asking for a sign-in',
+          `the stored login was dead, so the copy the live session (pid ${lease.pid}) holds for this ` +
+          'account was put in its place, to be checked before it is used',
       },
       ctx,
     );

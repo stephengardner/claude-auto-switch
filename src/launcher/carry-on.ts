@@ -138,6 +138,13 @@ export interface CarryOnOptions {
   /** When the login under Claude was replaced. */
   movedAt: number;
   /**
+   * When the turn was refused, for one refused for its login: what somebody
+   * has been typing since then they are typing about it, so they are there to
+   * carry on themselves, and the draft is not to be lost to a relaunch. A
+   * usage wall leaves it out: only a key pressed after the move counts then.
+   */
+  refusedAt?: number;
+  /**
    * The main thread stopped on the limit, so the session waits until it is
    * told to carry on. False when only a subagent met it.
    */
@@ -180,7 +187,8 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
         ? { do: 'done', outcome: 'delivered', why: 'Claude took it and was not refused' }
         : wait;
     }
-    if (view.lastKeyAt >= options.movedAt) {
+    const typingSince = options.refusedAt !== undefined && view.lastKeyAt >= options.refusedAt && !inputBoxEmpty(view);
+    if (view.lastKeyAt >= options.movedAt || typingSince) {
       return { do: 'done', outcome: 'attended', why: 'somebody is at the keyboard' };
     }
     if (refusedTooOften)

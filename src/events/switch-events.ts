@@ -34,6 +34,8 @@ export type SwitchEventKind =
 export type SwitchReason =
   /** The account ran out of room: a usage window, or a model's own. */
   | 'capacity'
+  /** Claude was refused because the account's login no longer worked. */
+  | 'login-refused'
   /** Asked for: `ccx use`, `ccx swap`, the dashboard. */
   | 'asked'
   /** Moved before running out (rotation.proactivePercent, `ccx auto`). */
@@ -155,7 +157,9 @@ export function toSwitchEvent(record: EventRecord): SwitchEvent | null {
   });
   switch (record.kind) {
     case 'cap-relief':
-      return to ? event('moved', 'capacity', from, to) : null;
+      // One kind for both moves ccx makes on a refused turn; `login` is what was
+      // learned about a login refused, and is on no other.
+      return to ? event('moved', data.login === undefined ? 'capacity' : 'login-refused', from, to) : null;
     case 'switch':
       return to ? event('moved', recordedReason(data.reason), from, to) : null;
     case 'switch-request':

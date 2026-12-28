@@ -4,10 +4,11 @@ import { createCarryOn, CARRY_ON_TIMING, type CarryOn, type CarryOnView } from '
 const T = { pickupMs: 1_000, settleMs: 200, submitMs: 500, answerMs: 800, blockedMs: 3_000 };
 const MOVED = 10_000;
 
-function carryOn(over: { stalled?: boolean; canRelaunch?: boolean } = {}): CarryOn {
+function carryOn(over: { stalled?: boolean; canRelaunch?: boolean; refusedAt?: number } = {}): CarryOn {
   return createCarryOn({
     prompt: 'carry on',
     movedAt: MOVED,
+    ...(over.refusedAt !== undefined ? { refusedAt: over.refusedAt } : {}),
     stalled: over.stalled ?? true,
     canRelaunch: over.canRelaunch ?? true,
     timing: T,
@@ -55,6 +56,15 @@ describe('when a carry-on prompt may be typed into a live session', () => {
     expect(carryOn().step(view(READY, { status: { status: 'shell', forMs: 5_000 } }))).toEqual({
       do: 'type',
     });
+  });
+
+  it('leaves a draft begun since a login was refused to whoever is writing it, never ending Claude under them', () => {
+    const REFUSED = MOVED - 3_000;
+    const c = carryOn({ refusedAt: REFUSED });
+    expect(c.step(view(READY, { lastKeyAt: REFUSED + 1_000 }))).toMatchObject({ do: 'done', outcome: 'attended' });
+    // A prompt they sent since, which was refused as well, is carried on from.
+    const sent = { lastKeyAt: REFUSED + 1_000, endedOnEnter: true, promptAt: REFUSED + 1_001 };
+    expect(carryOn({ refusedAt: REFUSED }).step(view(READY, sent))).toEqual({ do: 'type' });
   });
 
   it('types only into a program that reads a marked paste as text', () => {

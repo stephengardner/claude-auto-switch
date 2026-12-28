@@ -185,9 +185,10 @@ export async function runHotSwapSession(deps: HotSwapDeps): Promise<number> {
   deps.setAsideNow?.(() => new Set([...capped, ...needsLogin, ...activeHolds(Date.now())]));
 
   for (;;) {
-    const account: HotSwapAccount | null =
+    let account: HotSwapAccount | null =
       forced ?? deps.nextAccount(new Set([...capped, ...needsLogin, ...activeHolds(Date.now())]));
     forced = null;
+    const lastChance = account === null;
     if (!account) {
       // Out of accounts to rotate to. If what is exhausted is one model rather
       // than the accounts, run anyway and let Claude say so: it can still work
@@ -202,32 +203,24 @@ export async function runHotSwapSession(deps: HotSwapDeps): Promise<number> {
       // forever, which is a hang rather than a wrong answer, and the caller
       // cannot see it happening.
       if (fallback && lastResortsTried.has(fallback.account.name)) fallback = null;
-      if (fallback) {
-        lastResortsTried.add(fallback.account.name);
-        deps.notify(fallback.message);
-        const outcome = await deps.runSession(fallback.account, !first, { ignoreLimits: true });
-        // The last resort is chosen for having ROOM, which says nothing about
-        // whether its stored login still works. A dead one here must take the
-        // same path as anywhere else, or it returns the dead session's exit code
-        // and the operator is told nothing about why.
-        if (outcome.kind === 'needs-login') {
-          needsLogin.add(fallback.account.name);
-          deps.notify(`"${fallback.account.name}" needs signing in again; trying another account...`);
-          continue;
-        }
-        return outcome.exitCode;
+      if (!fallback) {
+        deps.report(
+          outOfAccountsMessage({
+            capped: [...capped, ...(deps.knownCappedAccounts?.() ?? [])],
+            refused: [...needsLogin],
+            neverSignedIn: deps.accountsNeverSignedIn?.() ?? [],
+          }),
+        );
+        return 1;
       }
-      deps.report(
-        outOfAccountsMessage({
-          capped: [...capped, ...(deps.knownCappedAccounts?.() ?? [])],
-          refused: [...needsLogin],
-          neverSignedIn: deps.accountsNeverSignedIn?.() ?? [],
-        }),
-      );
-      return 1;
+      lastResortsTried.add(fallback.account.name);
+      deps.notify(fallback.message);
+      account = fallback.account;
     }
 
-    const outcome = await deps.runSession(account, !first);
+    const outcome = await (lastChance
+      ? deps.runSession(account, !first, { ignoreLimits: true })
+      : deps.runSession(account, !first));
 
     if (outcome.kind === 'needs-login') {
       // Its stored login is finished, so starting here would hand Claude a dead
@@ -247,6 +240,11 @@ export async function runHotSwapSession(deps: HotSwapDeps): Promise<number> {
       continue;
     }
     first = false;
+
+    // The usage of a last resort was known to be out when it was started, so
+    // its running out says nothing new. Everything else is carried on like any
+    // run's: a login refused under it, or another account asked for.
+    if (lastChance && outcome.kind === 'capped' && !outcome.unproven) return outcome.exitCode;
 
     if (outcome.kind === 'capped') {
       // The session may have moved via a seamless swap; attribute to the real one.
