@@ -11,6 +11,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { configHome, type PathCtx } from '../config/paths.js';
+import { answerIn, parsed } from '../session/transcript.js';
 import { readJsonFile, writeJsonFile } from '../util/fs-json.js';
 import { z } from 'zod';
 import { openTerminal, type TerminalDeps, type TerminalResult } from './terminal.js';
@@ -437,10 +438,8 @@ export function lastModelIn(transcriptPath: string): string | null {
       const lines = buffer.toString('utf8').split('\n').reverse();
       for (const line of lines) {
         if (!line.includes('"type":"assistant"')) continue;
-        // A subagent's turn, kept inline by older Claude versions, is not the conversation's model.
-        if (line.includes('"isSidechain":true')) continue;
-        const match = /"model":"([^"]+)"/.exec(line);
-        if (match && match[1] !== '<synthetic>') return match[1] as string;
+        const answer = answerIn(parsed(line));
+        if (answer) return answer.model;
       }
     } finally {
       closeSync(fd);

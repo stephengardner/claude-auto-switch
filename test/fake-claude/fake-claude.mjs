@@ -719,7 +719,8 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
     if (refuseWhen) {
       const t = setInterval(() => {
         if (!existsSync(refuseWhen)) return;
-        clearInterval(t);
+        // Taken away, so that a test can ask for another.
+        rmSync(refuseWhen, { force: true });
         refuse();
       }, 50);
       if (t.unref) t.unref();
@@ -801,6 +802,25 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
         }
         turnRunning = true;
         setStatus('busy');
+        // What a refused prompt's record gains before the refusal: "step", the
+        // answer to its first step; or an entry that says nothing of the login
+        // in use: an "old" answer, one "synthetic" or a "subagent"'s.
+        const first = refused ? process.env.FAKE_CLAUDE_BEFORE_REFUSAL : undefined;
+        if (first) {
+          const entry = {
+            type: 'assistant',
+            isSidechain: first === 'subagent',
+            timestamp: new Date(Date.now() - (first === 'old' ? 3_600_000 : 0)).toISOString(),
+            message: {
+              model: first === 'synthetic' ? '<synthetic>' : 'claude-opus-5-5',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'one step' }],
+            },
+          };
+          const subagents = path.join(path.dirname(transcript), recordedId, 'subagents');
+          if (first === 'subagent') mkdirSync(subagents, { recursive: true });
+          appendFileSync(first === 'subagent' ? path.join(subagents, 'agent-a1.jsonl') : transcript, `${JSON.stringify(entry)}\n`);
+        }
         setTimeout(() => {
           // Refused for the login, as the timed refusal is, when that is what this run refuses with.
           const forLogin = process.env.FAKE_CLAUDE_REFUSE_AS === 'signed-out';
@@ -812,7 +832,7 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
                 type: 'assistant',
                 isSidechain: false,
                 timestamp: new Date().toISOString(),
-                message: { role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
+                message: { model: 'claude-opus-5-5', role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
               };
           appendFileSync(transcript, `${JSON.stringify(answer)}\n`);
           if (refused && !forLogin) showRefusal(answer);
@@ -935,7 +955,7 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
                   type: 'assistant',
                   isSidechain: false,
                   timestamp: new Date().toISOString(),
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
+                  message: { model: 'claude-opus-5-5', role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
                 };
             const typedAfter =
               refused && process.env.FAKE_CLAUDE_PROMPT_WITH_REFUSAL

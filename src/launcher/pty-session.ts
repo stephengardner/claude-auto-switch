@@ -6,6 +6,7 @@ import { matchesCapText, resetAtIn } from './cap-detect.js';
 import type { RecordedRefusal } from '../session/refused-turn.js';
 import type { RefusalGate } from '../session/refusal-gate.js';
 import { createRecordWatch, type ReadRefusal } from '../session/record-watch.js';
+import type { LoginRefusal } from '../session/transcript.js';
 import { createCheckBackoff } from '../session/check-backoff.js';
 import { invokerArgs, type ClaudeInvoker } from '../invoker.js';
 import { writeSecretFile } from '../util/secret-file.js';
@@ -161,7 +162,7 @@ export interface PtySessionOptions {
    * carries the conversation on elsewhere without holding the account against
    * it. When absent, nothing happens.
    */
-  verifySignedOut?: (text: string) => Promise<SignedOutVerdict>;
+  verifySignedOut?: (text: string, at: number | null) => Promise<SignedOutVerdict>;
   /**
    * Do not act on usage limits during this run. Used for the deliberate "run
    * anyway" case, where the limit is already known and the operator needs the
@@ -401,7 +402,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
       configDir: options.configDir,
       startsNew: !wantsExistingConversation(options.args),
       launchedAt: startedAt,
-      ...(options.limitGate ? { gate: options.limitGate } : {}),
+      ...(options.limitGate ? { gate: { ...options.limitGate, promptDue: () => carryOn !== null } } : {}),
     });
     /** Whether that record can be read yet. Until it can, the screen stands in for it. */
     let recordReadable = false;
@@ -495,7 +496,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
         watched = { conversation, since: Date.now() };
       }
       // Not a limit, so watched even when limits are not.
-      if (seen.signedOut !== null) onSignedOut(seen.signedOut.text);
+      if (seen.signedOut !== null) onSignedOut(seen.signedOut);
       if (seen.refusals.length === 0 || limitsIgnored()) return;
       for (const refusal of seen.refusals) {
         const { text, hit } = hitOf(refusal);
@@ -511,7 +512,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
      * read after the child exited, the last chance there is, so the quiet
      * period does not apply.
      */
-    const onSignedOut = (text: string, last = false): void => {
+    const onSignedOut = ({ text, at }: LoginRefusal, last = false): void => {
       if (!options.verifySignedOut || checkingLogin || signedOut !== null || switching) return;
       if (cap.isSet() || pendingCapRelief) return;
       if (!last && (exited || Date.now() < loginQuietUntil)) return;
@@ -523,7 +524,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
       checkingLogin = true;
       const refusedAt = Date.now();
       pendingLoginCheck = options
-        .verifySignedOut(text)
+        .verifySignedOut(text, at)
         .catch((): SignedOutVerdict => ({ kind: 'left' }))
         .then((verdict) => {
           checkingLogin = false;
@@ -1246,7 +1247,7 @@ export function runPtySession(options: PtySessionOptions): Promise<SessionOutcom
           if (final.readable && !ignoring) recordReadable = true;
           // A "Please run /login" written just before the exit is asked about
           // too; finalize waits for the answer.
-          if (final.signedOut !== null) onSignedOut(final.signedOut.text, true);
+          if (final.signedOut !== null) onSignedOut(final.signedOut, true);
           // The main thread's only, as above.
           const lastRefusal = ignoring
             ? undefined

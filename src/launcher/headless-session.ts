@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { invokerArgs, type ClaudeInvoker } from '../invoker.js';
-import { createRefusalFollower, type Refusal } from '../session/transcript.js';
+import { createRefusalFollower, type LoginRefusal, type Refusal } from '../session/transcript.js';
 import { REFUSAL_MAX_AGE_MS, type RecordedRefusal } from '../session/refused-turn.js';
 import { createOutputLog, SHOWN_WAIT_MS } from '../session/own-output.js';
 import { gateRefusals, type RefusalGate } from '../session/refusal-gate.js';
@@ -52,7 +52,7 @@ export interface HeadlessSessionOptions {
    * loop to carry it on elsewhere, and a login found working again relaunches
    * it on the same account.
    */
-  verifySignedOut?: (text: string) => Promise<SignedOutVerdict>;
+  verifySignedOut?: (text: string, at: number | null) => Promise<SignedOutVerdict>;
   /** As runPtySession's: asked when a limit turns up, or `true` for the whole run. */
   ignoreLimits?: boolean | (() => boolean);
   /** As runPtySession's: which refused turns are held back or passed over. */
@@ -369,10 +369,10 @@ export function runHeadlessSession(options: HeadlessSessionOptions): Promise<Ses
    * conversation carries on on the next account either way; a login found
    * working again carries it on on the same one.
    */
-  const loginEvidence = (text: string): void => {
+  const loginEvidence = ({ text, at }: LoginRefusal): void => {
     if (!options.verifySignedOut || checkingLogin !== null || signedOut !== null || loginUnknown !== null) return;
     checkingLogin = options
-      .verifySignedOut(text)
+      .verifySignedOut(text, at)
       .catch((): SignedOutVerdict => ({ kind: 'left' }))
       .then((verdict) => {
         if (switchTo || capped || interruptedBy !== null) return;
@@ -394,7 +394,7 @@ export function runHeadlessSession(options: HeadlessSessionOptions): Promise<Ses
     const seen = record.poll(conversation);
     recordReadable = recordReadable || seen.readable;
     // Not a limit, so watched even when limits are not.
-    if (seen.signedOut !== null) loginEvidence(seen.signedOut.text);
+    if (seen.signedOut !== null) loginEvidence(seen.signedOut);
     if (seen.refusals.length === 0 || limitsIgnored()) return;
     for (const refusal of seen.refusals) {
       // A subagent's refusal ends nothing here: a headless run cannot be moved

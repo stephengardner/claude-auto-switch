@@ -40,13 +40,26 @@ describe('what was refused for its login in one run', () => {
     expect(refused.refused('work', 'third')).toBe(false);
   });
 
-  it('forgets an account that was served, and counts moves whatever else is forgotten', () => {
+  it('believes once that a refusal is about the login before the mending', () => {
     const refused = createRefusedLogins();
     refused.refused('work', 'first');
+    refused.carriesOn('work');
+    expect(refused.refused('work', 'second', true)).toBe(false);
+    refused.carriesOn('work');
+    expect(refused.refused('work', 'second', true)).toBe(true);
+  });
+
+  it('forgets every account and every move once a turn is answered', () => {
+    const refused = createRefusedLogins();
+    for (const account of ['work', 'home']) refused.refused(account, 'first');
+    refused.carriesOn('work');
     expect(refused.moves(1)).toBe(1);
-    refused.served('work');
+    expect(refused.moves(1)).toBe(2);
+    expect(refused.moves(-1)).toBe(1);
+    refused.answered();
     expect(refused.leavesOut('work', () => 'first')).toBe(false);
-    expect(refused.moves()).toBe(1);
-    expect(refused.moves(-1)).toBe(0);
+    expect(refused.leavesOut('home', () => 'first')).toBe(false);
+    expect(refused.moves()).toBe(0);
+    expect(refused.refused('work', 'first')).toBe(false);
   });
 });

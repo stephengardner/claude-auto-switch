@@ -422,6 +422,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
           writeFileSync(s.exitClaude, '');
         }
       };
+      // Renewed just before, so there is a login to save home.
+      claudeSaves(s.folder, loginOf('A', 2), true);
       writeSwitchRequest('B', Date.now(), 'seamless', s.context.ctx, process.pid);
       await until(() => endedAt > 0, 15_000);
     });

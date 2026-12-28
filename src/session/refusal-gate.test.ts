@@ -1,6 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { gateRefusals, type RefusalGate } from './refusal-gate.js';
-import type { Refusal, RefusalFollower } from './transcript.js';
+import type { RecordNews, Refusal, RefusalFollower } from './transcript.js';
 
 const refusal = (at: number | null): Refusal => ({
   error: 'rate_limit',
@@ -21,7 +21,7 @@ function recordOf(): { follower: RefusalFollower; write: (r: Refusal) => void; l
         looks += 1;
         const refusals = waiting;
         waiting = [];
-        return { readable: true, refusals, promptAt: null, subagentsWrote: false, signedOut: null };
+        return { readable: true, refusals, promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null };
       },
     },
     write: (r) => waiting.push(r),
@@ -41,7 +41,7 @@ describe('holding refused turns back', () => {
     const gate: RefusalGate = { held: () => held, ignores: () => false };
     const gated = gateRefusals(record.follower, gate);
     record.write(refusal(1_000));
-    expect(gated.poll('id')).toEqual({ readable: false, refusals: [], promptAt: null, subagentsWrote: false, signedOut: null });
+    expect(gated.poll('id')).toEqual({ readable: false, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null });
     expect(record.looks()).toBe(0);
     held = false;
     expect(gated.poll('id').refusals).toEqual([refusal(1_000)]);
@@ -54,7 +54,7 @@ describe('holding refused turns back', () => {
     expect(gated.poll('id').readable).toBe(true);
     held = true;
     // Nor a prompt or a subagent's writing: those are read on the first look after it.
-    expect(gated.poll('id')).toEqual({ readable: true, refusals: [], promptAt: null, subagentsWrote: false, signedOut: null });
+    expect(gated.poll('id')).toEqual({ readable: true, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null });
   });
 
   it('drops the turns the gate says to pass over, and keeps the rest in order', () => {
@@ -65,16 +65,76 @@ describe('holding refused turns back', () => {
     expect(gated.poll('id').refusals.map((r) => r.at)).toEqual([1_999, 3_001, null]);
   });
 
-  it('passes over a turn refused for a login Claude no longer holds, and hands on one refused since', () => {
-    let at: number | null = 1_999;
+  /** A record whose next look brings what `write` was given, behind a gate that says how long a refused login waits. */
+  const withLogin = (waits: (at: number) => number | null, promptDue?: () => boolean) => {
+    let next: Partial<RecordNews> = {};
+    const told: number[] = [];
     const follower: RefusalFollower = {
-      poll: () => ({ readable: true, refusals: [], promptAt: null, subagentsWrote: false, signedOut: { text: 'Login expired', at } }),
+      poll: () => {
+        const news = { readable: true, refusals: [], promptAt: null, answeredAt: null, subagentsWrote: false, signedOut: null, ...next };
+        next = {};
+        return news;
+      },
     };
-    const gated = gateRefusals(follower, { held: () => false, ignores: () => false, ignoresLogin: (when) => when !== null && when < 2_000 });
-    expect(gated.poll('id').signedOut).toBeNull();
-    at = 2_000;
-    expect(gated.poll('id').signedOut).toEqual({ text: 'Login expired', at: 2_000 });
-    at = null;
-    expect(gated.poll('id').signedOut).toEqual({ text: 'Login expired', at: null });
+    const gated = gateRefusals(
+      follower,
+      { held: () => false, ignores: () => false, loginWait: waits, answered: (at) => told.push(at), unanswered: () => told.push(-1), ...(promptDue ? { promptDue } : {}) },
+    );
+    return { look: (news: Partial<RecordNews> = {}) => ((next = news), gated.poll('id').signedOut), told };
+  };
+  const out = (at: number | null) => ({ text: 'Login expired', at });
+  afterEach(() => vi.useRealTimers());
+
+  it('hands on a refused login at once, after its wait, or never, as the gate says', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    let wait: number | null = 0;
+    const { look } = withLogin(() => wait);
+    expect(look({ signedOut: out(9_000) })).toEqual(out(9_000));
+    expect(look()).toBeNull();
+    // With no time of its own it was read now.
+    expect(look({ signedOut: out(null) })).toEqual(out(10_000));
+    wait = null;
+    expect(look({ signedOut: out(9_500) })).toBeNull();
+    wait = 5_000;
+    expect(look({ signedOut: out(9_900) })).toBeNull();
+    vi.setSystemTime(14_999);
+    wait = 0;
+    expect(look()).toBeNull();
+    vi.setSystemTime(15_000);
+    expect(look()).toEqual(out(9_900));
+    expect(look()).toBeNull();
+  });
+
+  it('lets a refused login that waits go once a later prompt or answer is seen, and holds it while a prompt is due', () => {
+    vi.useFakeTimers({ now: 10_000 });
+    let due = false;
+    const { look } = withLogin((at) => (Date.now() < 15_000 ? 15_000 - at : 0), () => due);
+    for (const later of [{ promptAt: 10_001 }, { answeredAt: 10_001 }]) {
+      vi.setSystemTime(10_000);
+      expect(look({ signedOut: out(10_000) })).toBeNull();
+      look(later);
+      vi.setSystemTime(20_000);
+      expect(look()).toBeNull();
+    }
+    vi.setSystemTime(10_000);
+    expect(look({ signedOut: out(10_000), promptAt: 9_999 })).toBeNull();
+    vi.setSystemTime(20_000);
+    due = true;
+    expect(look()).toBeNull();
+    due = false;
+    expect(look()).toEqual(out(10_000));
+  });
+
+  it('tells of an answer before a refusal read with it, and of half an hour of prompts with neither', () => {
+    const { look, told } = withLogin((at) => (told.length > 0 ? 0 : at));
+    expect(look({ answeredAt: 5, signedOut: out(6) })).toEqual(out(6));
+    const min = 60_000;
+    for (const promptAt of [min, 30 * min]) look({ promptAt });
+    // Answered in between, so counted from the next one on.
+    look({ answeredAt: 30 * min + 1 });
+    for (const promptAt of [40 * min, 69 * min]) look({ promptAt });
+    expect(told).toEqual([5, 30 * min + 1]);
+    look({ promptAt: 70 * min });
+    expect(told.at(-1)).toBe(-1);
   });
 });

@@ -209,18 +209,30 @@ turns the renewal away without saying the login is finished counts as nothing
 learned. Each outcome is in the event log. An account Anthropic put on hold
 shows as `on hold`, since signing in again does not bring it back.
 
-A session is not passed round for this. An account whose login was refused in a
-run is not gone back to for another refused login until it holds one Claude was
-not refused with there; for a usage limit it comes after every other account with
-room. And a run moves for a refused login at most once for each other account it
-has. After that, or with no other account to go to, the session stays where it
-is, is not told to carry on, and the event log says so once.
+A session is not passed round for this. ccx keeps in mind which accounts were
+refused and how often the session was moved for it, and only until a turn is
+answered. Until then an account that was refused comes after every other, unless
+it holds a login Claude was not refused with there, and a session moves off
+logins nothing could be learned about at most once for each other account it
+has. After that, or with no other account to go to, it stays where it is, is not
+told to carry on, and the event log says so once. A login the token endpoint
+refused is always moved off, if need be onto an account nothing could be learned
+about; with no login left that may work, the run ends and names the accounts to
+sign in to.
 
-Nor is it moved for old news. A refused turn counts by the time Claude recorded
-it: one from before this Claude was started, or from before the session's login
-was last renewed or replaced, is passed over, and so is one in the 35 seconds
-after that, which Claude may need to read the new login. A turn refused in those
-seconds for the new login itself is acted on at the next refusal.
+Whether a turn was answered is read from Claude's record of the conversation: an
+answer to the main thread that names the model it came from. It counts when it is
+later than the last move, renewal or start of Claude. A subagent's does not,
+since nothing says which login it was asked with. If half an hour of prompts
+shows neither an answer nor a refusal, the event log says once that no answer can
+be seen, and the record of refusals then lasts for the whole run.
+
+Nor is a session moved for old news. A refused turn counts by the time Claude
+recorded it. One from before this Claude was started is passed over. One from
+before the session's login was last renewed or replaced, or from the 35 seconds
+after that, which Claude may need to read the new login, waits until they are
+over. Then Anthropic is asked about the login the session holds, unless a prompt
+or an answer came after the refusal. The event log has a line for each.
 
 Several rules keep this from costing a login. Sessions on one account are
 refused together, and a refresh token works once, so the login they share is

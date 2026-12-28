@@ -1,6 +1,7 @@
 /**
- * What was refused in one run: each account a turn was refused on for its
- * login, and the logins that says something about.
+ * What was refused since a turn was last answered: each account a turn was
+ * refused on for its login, and the logins that says something about. In a
+ * loop no turn is answered, so nothing is forgotten there.
  *
  * One record, because every question about such a refusal is the same one:
  * is there anything here Claude has not been turned away with already? Asked
@@ -17,15 +18,16 @@ export interface RefusedLogins {
   /**
    * A turn on `account` was refused while the session held `login`
    * (credentialFingerprint; null for none). True when it comes soon after the
-   * session was told to carry on there, so what mended it did not.
+   * session was told to carry on there, so what mended it did not. `late`: it
+   * may be about the login before the mending, which is believed once.
    */
-  refused(account: string, login: string | null): boolean;
+  refused(account: string, login: string | null, late?: boolean): boolean;
   /** This run renewed the login of `account`, which now holds `login`. Nothing for an account not refused here. */
   renewed(account: string, login: string | null): void;
   /** The session carries on on `account`, on a login found working. */
   carriesOn(account: string): void;
-  /** Anthropic answered a turn on `account`, if only with a limit: its login is served. */
-  served(account: string): void;
+  /** A turn was answered: all of this is forgotten, the moves too. */
+  answered(): void;
   /** Whether `login` is one of `account`'s that Claude has not been turned away with here. */
   isNews(account: string, login: string | null): boolean;
   /** Whether a move leaves `account` out: it was refused here, and `stored`, what it holds now, is no news. */
@@ -42,16 +44,18 @@ export interface RefusedLogins {
 const SAME_TROUBLE_MS = 10 * 60_000;
 
 export function createRefusedLogins(now: () => number = Date.now): RefusedLogins {
-  const record = new Map<string, { tried: Set<string>; carriedOnAt: number | null }>();
+  const record = new Map<string, { tried: Set<string>; carriedOnAt: number | null; excused: boolean }>();
   let moves = 0;
   const isNews = (account: string, login: string | null): boolean =>
     login !== null && !record.get(account)?.tried.has(login);
   return {
-    refused(account, login) {
-      const entry = record.get(account) ?? { tried: new Set<string>(), carriedOnAt: null };
+    refused(account, login, late = false) {
+      const entry = record.get(account) ?? { tried: new Set<string>(), carriedOnAt: null, excused: false };
       record.set(account, entry);
       if (login !== null) entry.tried.add(login);
-      const again = entry.carriedOnAt !== null && now() - entry.carriedOnAt < SAME_TROUBLE_MS;
+      const soon = entry.carriedOnAt !== null && now() - entry.carriedOnAt < SAME_TROUBLE_MS;
+      const again = soon && (!late || entry.excused);
+      entry.excused = late;
       entry.carriedOnAt = null;
       return again;
     },
@@ -62,7 +66,10 @@ export function createRefusedLogins(now: () => number = Date.now): RefusedLogins
       const entry = record.get(account);
       if (entry) entry.carriedOnAt = now();
     },
-    served: (account) => void record.delete(account),
+    answered() {
+      record.clear();
+      moves = 0;
+    },
     isNews,
     leavesOut: (account, stored) => record.has(account) && !isNews(account, stored()),
     moves: (by) => (moves += by ?? 0),

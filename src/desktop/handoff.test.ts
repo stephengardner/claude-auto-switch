@@ -219,6 +219,7 @@ describe('handing over', () => {
         JSON.stringify({ type: 'assistant', message: { model: 'claude-fable-5' } }),
         JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5' } }),
         JSON.stringify({ type: 'assistant', message: { model: '<synthetic>' } }),
+        JSON.stringify({ type: 'assistant', isApiErrorMessage: true, message: { model: 'claude-sonnet-5' } }),
         // A subagent's turn, inline in older transcripts.
         JSON.stringify({
           isSidechain: true,

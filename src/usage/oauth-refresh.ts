@@ -244,7 +244,8 @@ function* renewWithEditorSteps(
   if (!lock.held) return { status: 'busy', detail: 'your editor is renewing this login' };
   try {
     const outcome = yield* renewUnderLockSteps(accountDir, options);
-    if (outcome.status === 'refreshed') {
+    // Not needed any more: somebody signed in meanwhile, and the editor still holds the login that retired.
+    if (outcome.status === 'refreshed' || outcome.status === 'not-needed') {
       try {
         const renewal = yield* readCredentialSteps(credentialPath(accountDir), keychainOnTimers);
         yield* replaceFolderLoginSteps(editor, retired, renewal, keychainOnTimers);

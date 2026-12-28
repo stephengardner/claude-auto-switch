@@ -1,21 +1,21 @@
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { runCommand } from '../../src/commands/run.js';
 import { hasWorkingLogin } from '../../src/accounts/account-login.js';
 import { sessionDirFor } from '../../src/session/session-dir.js';
-import { setActive } from '../../src/state/active.js';
-import type { CliContext } from '../../src/context.js';
 import {
   EXPIRED,
   eventsOf,
-  loginContext,
+  forgetTheFake,
   loginIn,
   loginServer,
-  newHome,
-  signedInAccount,
+  moves,
+  onA,
+  outcomes,
   signIn,
+  stays,
   typeable,
 } from './login-server.js';
-import { FAKE_ENV, PTY_AVAILABLE, QUICK, freshUsage, launches, prompts, readLog } from './typeable-claude.js';
+import { PTY_AVAILABLE, QUICK, launches, prompts } from './typeable-claude.js';
 
 /**
  * What a turn refused for its login must never cost the session it is refused
@@ -25,35 +25,8 @@ import { FAKE_ENV, PTY_AVAILABLE, QUICK, freshUsage, launches, prompts, readLog 
  * as in signed-out-keeps-logins.test.ts, which is about the logins.
  */
 
-const moves = (context: CliContext): unknown[] =>
-  eventsOf(context, 'cap-relief').map((e) => [e.data?.from, e.data?.to]);
-const outcomes = (context: CliContext): unknown[] => eventsOf(context, 'signed-out-check').map((e) => e.data?.outcome);
-const stays = (context: CliContext): unknown[] =>
-  eventsOf(context, 'signed-out-check').filter((e) => e.data?.stayed).map((e) => e.data?.account);
-
 describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a turn refused for its login, and the session it is refused in', () => {
-  afterEach(() => {
-    for (const name of [...FAKE_ENV, 'FAKE_CLAUDE_REFUSE_AS', 'FAKE_CLAUDE_SIGNED_OUT_SAYS']) delete process.env[name];
-    vi.unstubAllGlobals();
-  });
-
-  /** A session on A, the first of `names`, with room on each. */
-  const onA = async (
-    what: string,
-    names: string[],
-    server: ReturnType<typeof loginServer>,
-    env: (runsLog: string) => Record<string, string>,
-    over: Partial<CliContext> = {},
-  ) => {
-    const { home, runsLog } = newHome(what);
-    Object.assign(process.env, env(runsLog));
-    const context = { ...loginContext(home, server), carryOn: QUICK, ...over };
-    const dirs: Record<string, string> = {};
-    for (const name of names) dirs[name] = await signedInAccount(context, home, name, `${name.toLowerCase()}@example.com`);
-    freshUsage(home, names);
-    setActive('A', context.ctx);
-    return { context, dirs, log: () => readLog(runsLog) };
-  };
+  afterEach(forgetTheFake);
 
   it(
     'moves it to each account once when the token endpoint turns every renewal away without saying the login is finished',
@@ -154,7 +127,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a turn refused for its login
         expect(await runCommand(context, [])).toBe(0);
 
         expect(server.renewals).toEqual(['r-A']);
-        expect(outcomes(context)).toEqual(['renewed']);
+        // The second is held until the prompt is answered, and nothing asks about it then.
+        expect(outcomes(context)).toEqual(['renewed', 'waits']);
         expect(moves(context)).toEqual([]);
         expect(prompts(log())).toEqual([expect.objectContaining({ marker: 'A', refused: false })]);
       },
@@ -172,7 +146,7 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a turn refused for its login
     expect(await runCommand(context, [])).toBe(0);
 
     expect(server.renewals).toEqual([]);
-    expect(outcomes(context)).toEqual([]);
+    expect(outcomes(context)).toEqual(['passed-over']);
     expect(prompts(log())).toEqual([]);
   });
 

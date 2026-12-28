@@ -89,6 +89,7 @@ describe('following a conversation record', () => {
       readable: true,
       refusals: [],
       promptAt: null,
+      answeredAt: null,
       subagentsWrote: false,
       signedOut: null,
     });
@@ -158,6 +159,7 @@ describe('following a conversation record', () => {
       readable: false,
       refusals: [],
       promptAt: null,
+      answeredAt: null,
       subagentsWrote: false,
       signedOut: null,
     });
@@ -344,6 +346,49 @@ describe('following the subagents of a conversation', () => {
     mkdirSync(path.dirname(other), { recursive: true });
     writeFileSync(other, line(subRefused()));
     expect(follow.poll(ID).refusals).toHaveLength(0);
+  });
+});
+
+describe('answers to the main thread', () => {
+  const at = (time: string): string => `2026-10-10T${time}.000Z`;
+  const answer = (time: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    ...answered,
+    isSidechain: false,
+    timestamp: at(time),
+    ...extra,
+  });
+
+  it('are told by the newest of them, once each', () => {
+    const { dir, file } = config();
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, line(answer('01:00:00')));
+    const follow = createRefusalFollower(dir);
+    // A resumed conversation's old answers are its past.
+    expect(follow.poll(ID).answeredAt).toBeNull();
+    appendFileSync(file, line(answer('02:06:00')) + line(answer('02:05:00')));
+    expect(follow.poll(ID).answeredAt).toBe(Date.parse(at('02:06:00')));
+    expect(follow.poll(ID).answeredAt).toBeNull();
+  });
+
+  it("are not a subagent's, nor anything Claude wrote itself, nor one with no time", () => {
+    const { dir, file } = config();
+    const sub = path.join(path.dirname(file), ID, 'subagents', 'agent-a1.jsonl');
+    mkdirSync(path.dirname(sub), { recursive: true });
+    writeFileSync(file, '');
+    const follow = createRefusalFollower(dir);
+    follow.poll(ID);
+    writeFileSync(sub, line(answer('02:00:00')));
+    appendFileSync(
+      file,
+      line(answer('02:00:01', { isSidechain: true })) +
+        // Claude 2.1.284 wrote one of its own with this flag off.
+        line(answer('02:00:02', { isApiErrorMessage: false, message: { model: '<synthetic>', content: [] } })) +
+        line(answer('02:00:03', { isApiErrorMessage: true })) +
+        line(answer('02:00:04', { message: { content: [] } })) +
+        line(answer('02:00:05', { timestamp: undefined })) +
+        line({ type: 'user', timestamp: at('02:00:06'), message: { model: 'claude-opus-5-5', content: '"type":"assistant"' } }),
+    );
+    expect(follow.poll(ID).answeredAt).toBeNull();
   });
 });
 

@@ -25,14 +25,19 @@ semantic versioning.
   rotation, and its login is asked about again a few minutes later. A worker
   takes the same answers by relaunch. Each outcome, with its reason, is in the
   event log.
-- **A session is not passed round for it.** An account whose login was refused
-  in a run is not gone back to until it holds another login, and a run moves for
-  a refused login at most once for each other account it has. After that, or
-  with no other account to go to, it stays where it is and the event log says
-  so.
-- **A refusal that is no longer true moves nothing.** One recorded before the
-  session's login was renewed or replaced, or read again in an old
-  conversation, renews no login and moves no session.
+- **A session is not passed round for it.** Until a turn is answered, ccx keeps
+  in mind which accounts were refused: one of them is gone back to only when it
+  holds another login or no other account is left, and a session moves off
+  logins it could learn nothing about at most once for each other account. After
+  that it stays where it is, and the event log says so. An answered turn clears
+  all of it, so a session open for days goes back to an account that has worked
+  since.
+- **A refusal is judged for the login it was about.** One recorded before this
+  Claude was started, or read again in an old conversation, renews no login and
+  moves no session. One that comes within 35 seconds of the login being renewed
+  or replaced, which is how long Claude may stay on the old one, is looked at
+  again when they are over, unless a prompt was taken meanwhile. The event log
+  has a line for each.
 - **A move for a refused login waits for whoever is typing.** With text in
   Claude's input box that has not been sent, or a dialog open, and a key pressed
   within the last minute, the session is left alone until they stop. If they

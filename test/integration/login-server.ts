@@ -8,9 +8,10 @@ import { loadConfig } from '../../src/config/config.js';
 import { configHome } from '../../src/config/paths.js';
 import type { CliContext } from '../../src/context.js';
 import { readEvents } from '../../src/events/log.js';
+import { setActive } from '../../src/state/active.js';
 import { readOauthToken, type LimitProbeResult } from '../../src/usage/limit-probe.js';
 import { sha256Fingerprint } from '../../src/util/fingerprint.js';
-import { TYPEABLE } from './typeable-claude.js';
+import { FAKE_ENV, QUICK, TYPEABLE, freshUsage, readLog } from './typeable-claude.js';
 
 /**
  * Anthropic, as far as a login is concerned: the usage read that says whether
@@ -202,4 +203,35 @@ export const typeable = (runsLog: string, refuseOn: string, says?: string): Reco
 export const newHome = (what: string): { home: string; runsLog: string } => {
   const home = mkdtempSync(path.join(tmpdir(), `cas-signed-out-${what}-`));
   return { home, runsLog: path.join(home, 'runs.jsonl') };
+};
+
+/** Where a session was moved for a refused turn, what each check of its login found, and where it was said to stay. */
+export const moves = (context: CliContext): unknown[] =>
+  eventsOf(context, 'cap-relief').map((e) => [e.data?.from, e.data?.to]);
+export const outcomes = (context: CliContext): unknown[] => eventsOf(context, 'signed-out-check').map((e) => e.data?.outcome);
+export const stays = (context: CliContext): unknown[] =>
+  eventsOf(context, 'signed-out-check').filter((e) => e.data?.stayed).map((e) => e.data?.account);
+
+/** A session on A, the first of `names`, with room on each. */
+export const onA = async (
+  what: string,
+  names: string[],
+  server: ReturnType<typeof loginServer>,
+  env: (runsLog: string) => Record<string, string>,
+  over: Partial<CliContext> = {},
+) => {
+  const { home, runsLog } = newHome(what);
+  Object.assign(process.env, env(runsLog));
+  const context = { ...loginContext(home, server), carryOn: QUICK, ...over };
+  const dirs: Record<string, string> = {};
+  for (const name of names) dirs[name] = await signedInAccount(context, home, name, `${name.toLowerCase()}@example.com`);
+  freshUsage(home, names);
+  setActive('A', context.ctx);
+  return { context, dirs, log: () => readLog(runsLog) };
+};
+
+/** What a test told the fake, and the token endpoint it stood in for, are undone. */
+export const forgetTheFake = (): void => {
+  for (const name of [...FAKE_ENV, 'FAKE_CLAUDE_REFUSE_AS', 'FAKE_CLAUDE_SIGNED_OUT_SAYS']) delete process.env[name];
+  vi.unstubAllGlobals();
 };

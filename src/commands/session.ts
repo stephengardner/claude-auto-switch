@@ -763,16 +763,16 @@ export async function runInteractiveHotSwap(
   let loginChangedAt = 0;
   /** When the login under the running Claude was last found working after a refusal, and that Claude's start. */
   let loginMendedAt = 0;
+  /** Since when the move for a refused turn has found a lock taken. */
+  let reliefWaitingSince: number | null = null;
   let launchedAt = 0;
   /**
-   * Whether a turn refused for the login at `at` is about one this Claude no
-   * longer holds: recorded before it was started, in a conversation it came to
-   * later, or before its login was replaced or mended and it can be counted on
-   * to have read it again, which is the wait before the carry-on prompt.
+   * When this Claude can be counted on to have read the login it holds: at its
+   * start, or after that was replaced or mended, the wait before the carry-on prompt.
    */
-  const refusedForOldLogin = (at: number): boolean => {
+  const loginReadBy = (): number => {
     const changed = Math.max(loginChangedAt, loginMendedAt);
-    return at < (changed > launchedAt ? changed + (context.carryOn?.pickupMs ?? CARRY_ON_TIMING.pickupMs) : launchedAt);
+    return changed > launchedAt ? changed + (context.carryOn?.pickupMs ?? CARRY_ON_TIMING.pickupMs) : launchedAt;
   };
   /** Where another live Claude on a refusal's conversation is looked for: this session's folder, and every account's. */
   const writers: WriterLookup = {
@@ -1023,6 +1023,12 @@ export async function runInteractiveHotSwap(
       if (mcp === 'park') yield* parkSessionMcpLogins(account, io);
       // The session is signed out. Nothing to write, and nothing that a later
       // poll would write either, until the file changes.
+      return 'settled';
+    }
+    // The account holds this very login: nothing to save, whoever has its lock.
+    const held = yield* credentialFingerprintSteps(sessionDir, io);
+    if (held !== null && held === (yield* credentialFingerprintSteps(account.dir, io))) {
+      if (mcp === 'park') yield* parkSessionMcpLogins(account, io);
       return 'settled';
     }
     // Identity guard. The session's config tracks whoever it is logged in as
@@ -1374,11 +1380,10 @@ export async function runInteractiveHotSwap(
             const sessionAt = temporary ? yield* readExpiresAtSteps(sessionCreds, io) : 0;
             const storedAt = temporary ? yield* readExpiresAtSteps(path.join(leaving.dir, CREDS), io) : 0;
             if (savesOnLeaving({ temporary }, () => sessionAt, () => storedAt)) {
-              // The account holds this very login: nothing to save, whoever has its lock.
-              const held = yield* credentialFingerprintSteps(sessionDir, io);
-              if (held !== null && held === (yield* credentialFingerprintSteps(leaving.dir, io))) return;
               const wait = how.underClaude ? 0 : undefined;
-              const saved = yield* saveBackSteps(leaving, undefined, io, wait, 'keep-target', !how.underClaude);
+              // Half the time a refused turn's move waits, and it saves without the account's lock: a relaunch costs more.
+              const longEnough = Date.now() - (reliefWaitingSince ?? Infinity) >= (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS) / 2;
+              const saved = yield* saveBackSteps(leaving, undefined, io, wait, 'keep-target', !how.underClaude || longEnough);
               // Not left behind unsaved: the move is tried again, as for Claude's own locks.
               if (saved === 'busy') throw new LoginBusy();
             }
@@ -1703,7 +1708,28 @@ export async function runInteractiveHotSwap(
   const limitGate: RefusalGate = {
     held: () => hop.holding() || moveUnderWay(),
     ignores: (refusal) => hop.duringHop(refusal.at),
-    ignoresLogin: (at) => hop.duringHop(at) || refusedForOldLogin(at ?? Date.now()),
+    loginWait: (at) => {
+      const passed = hop.duringHop(at) || at < launchedAt;
+      const left = passed ? null : at < loginReadBy() ? Math.max(0, loginReadBy() - Date.now()) : 0;
+      if (left === 0) return 0;
+      const what =
+        left === null
+          ? 'before this Claude held the one it has now, so nothing is done about it'
+          : `just after ccx replaced or renewed it: looked at again in ${Math.ceil(left / 1000)} s, unless a prompt is taken first`;
+      const data = { account: current?.name, outcome: passed ? 'passed-over' : 'waits' };
+      logEvent(`a turn was refused for its login ${what}`, { kind: 'signed-out-check', data });
+      return left;
+    },
+    // Not one from before the login was replaced or mended, which a visit to another account does too.
+    answered: (at) => {
+      if (at <= Math.max(loginChangedAt, loginMendedAt, launchedAt)) return;
+      refusedLogins.answered();
+      saidStayingOn = null;
+    },
+    unanswered: () => {
+      if (!saidUnanswered) logEvent("prompts are taken, but no answer can be seen in Claude's record of them", { kind: 'record-unread' });
+      saidUnanswered = true;
+    },
   };
   /** Ask Anthropic about the login in `dir` (accounts/login-check), the way every check here does. */
   const askLogin = (dir: string, deps: LoginCheckDeps = {}): Promise<LoginCheck> =>
@@ -1819,7 +1845,7 @@ export async function runInteractiveHotSwap(
    */
   const askAfterRefusal = async (
     on: Account,
-    text: string,
+    expired: boolean,
     refused: { login: string | null },
     deadline: number,
   ): Promise<RefusedLoginAnswer> => {
@@ -1889,7 +1915,7 @@ export async function runInteractiveHotSwap(
       carriedIn = false;
       const own = await askLogin(sessionDir, {
         renew: (_dir, rejected) => renewHere(rejected),
-        refused: { expired: SAYS_EXPIRED.test(text) },
+        refused: { expired },
       });
       if (carriedIn && own.state === 'renewed') return { state: 'carried' };
       if (own.state !== 'finished') return own;
@@ -2000,13 +2026,15 @@ export async function runInteractiveHotSwap(
    * later. A login found working a moment ago that Claude is refused with once
    * more is moved off, whatever Anthropic says of it now, so a prompt is never
    * typed into a refusal, nor a worker relaunched into one, over and over.
-   * A run moves for this at most once for every other account it has.
+   * Until a turn is answered, a session moves off logins nothing could be
+   * learned about at most once for every other account.
    * Never while away, for the reason given at `verifyCap`.
    */
   /** The refusal a move off its account is being made for: the login, by its fingerprint, and whether it followed a mend. */
   let loginMovedFor: { login: string | null; again: boolean } | null = null;
   /** The account the session was last said to stay on, refused as it is. */
   let saidStayingOn: string | null = null;
+  let saidUnanswered = false;
   /**
    * Whether the session's folder now holds a login that may work in place of
    * the `refused` one: the person signed in again, its Claude or another
@@ -2027,19 +2055,21 @@ export async function runInteractiveHotSwap(
     const carryOn = inPlaceCarryOn();
     return carryOn && { ...carryOn, keepsDraft: true };
   };
-  const checkSignedOut = async (text: string): Promise<SignedOutVerdict> => {
+  const checkSignedOut = async (text: string, at: number | null): Promise<SignedOutVerdict> => {
     const on = current;
     if (hop.away() || !on) return { kind: 'left' };
     const refusedLogin = { login: credentialFingerprint(sessionDir), again: false };
+    /** It may be about the login before this one: what Claude said of it proves nothing, and Anthropic is asked. */
+    const late = at !== null && at < loginReadBy();
     // With none left in the session, it was most likely the account's (see askAfterRefusal).
-    refusedLogin.again = refusedLogins.refused(on.name, refusedLogin.login ?? credentialFingerprint(on.dir));
+    refusedLogin.again = refusedLogins.refused(on.name, refusedLogin.login ?? credentialFingerprint(on.dir), late);
     const startedAt = Date.now();
     const deadline = startedAt + LOGIN_CHECK_MS;
     // Counted as a limit check is: nothing else moves the session meanwhile.
     capChecks += 1;
     let answer: RefusedLoginAnswer;
     try {
-      answer = (await within(() => askAfterRefusal(on, text, refusedLogin, deadline), LOGIN_CHECK_MS)) ?? {
+      answer = (await within(() => askAfterRefusal(on, !late && SAYS_EXPIRED.test(text), refusedLogin, deadline), LOGIN_CHECK_MS)) ?? {
         state: 'unknown',
         detail: `no answer came within ${LOGIN_CHECK_MS / 1000} s`,
       };
@@ -2078,18 +2108,20 @@ export async function runInteractiveHotSwap(
         : `${refused}, and ccx could not tell whether that login works, because ${answer.detail}`;
     const data = { account: on.name, outcome: answer.state, detail: answer.detail };
     // A login nothing could be learned about may well work: with no other
-    // account to carry the session on, ending it would only lose it. And a run
+    // account to carry the session on, ending it would only lose it. And one
     // moved once for each of its other accounts is not one a move will help.
     const moved = refusedLogins.moves();
     const staying =
-      moved > 0 && moved >= accounts.length - 1
-        ? `this run has moved ${moved === 1 ? 'once' : `${moved} times`} for a refused login already`
-        : answer.state === 'unknown' && !otherAccountFor(on.name)
-          ? 'no other account can take this session'
-          : null;
+      answer.state === 'finished'
+        ? null
+        : moved > 0 && moved >= accounts.length - 1
+          ? `it has moved ${moved === 1 ? 'once' : `${moved} times`} for a refused login since a turn was answered`
+          : otherAccountFor(on.name)
+            ? null
+            : 'no other account can take this session';
     if (staying !== null) {
       if (saidStayingOn !== on.name) {
-        const stays = `so it stays on "${on.name}"${answer.state === 'unknown' ? `, ${later}` : ''}`;
+        const stays = `so it stays on "${on.name}", ${later}`;
         // With Claude closed meanwhile, there is no session left to stay anywhere.
         notice(`${why}; ${staying}, ${waitingLine === null ? stays : 'and Claude has closed'}`, {
           kind: 'signed-out-check',
@@ -2370,18 +2402,17 @@ export async function runInteractiveHotSwap(
           roomOfFromSnapshot(context.ctx, now, context.config.rotation, runningModel()),
         ),
       );
-    // One whose login was refused here is left out, and only a session that met
-    // a limit, so on a login that is served, goes to one when no other has room.
+    // One whose login was refused here comes after every other, but before ending the session.
     const refused = refusedHere();
-    const roomy =
-      withRoomOnRunningModel(healthy.filter((a) => !refused.has(a.name)), now) ??
-      (refused.size === 0 || refused.has(capName) ? null : withRoomOnRunningModel(healthy, now));
+    const roomy = withRoomOnRunningModel(healthy.filter((a) => !refused.has(a.name)), now);
     if (roomy) return { account: roomy, anyway: null };
-    const setAside = new Set([...setAsideNow(), ...(refused.has(capName) ? refused : [])]);
-    if (pickAccount(new Set([capName, ...setAside, ...deadLogins()]), { quiet: true }) !== null) return null;
-    const guess = startAnyway(new Set([capName, ...setAside, ...seenOutNow(now)]), canTake);
+    const setAside = [capName, ...setAsideNow(), ...refused];
+    if (pickAccount(new Set([...setAside, ...deadLogins()]), { quiet: true }) !== null) return null;
+    const guess = startAnyway(new Set([...setAside, ...seenOutNow(now)]), canTake);
     const account = guess ? accounts.find((a) => a.name === guess.account.name) : undefined;
-    return guess && account ? { account, anyway: guess.message } : null;
+    if (guess && account) return { account, anyway: guess.message };
+    const last = otherAccountFor(capName) ? null : withRoomOnRunningModel(healthy, now);
+    return last && { account: last, anyway: null };
   };
 
   /**
@@ -2655,11 +2686,9 @@ export async function runInteractiveHotSwap(
       // An ended worker picks and claims nothing more: the start that follows
       // ends the run, whatever account it is handed.
       if (interruption?.exitCode != null) return { name: current?.name ?? '', dir: current?.dir ?? '' };
-      // As reliefPlan: one whose login was refused here only for a session that met a limit, when no other can.
-      const refused = refusedHere();
-      const others = new Set([...excluding, ...refused]);
-      const only = refused.has(current?.name ?? '') || pickAccount(others, { quiet: true }) !== null;
-      const pick = (): ReturnType<typeof pickAccount> => pickAccount(only ? others : excluding);
+      // As reliefPlan: one whose login was refused here after every other.
+      const left = otherAccountFor(current?.name ?? '') ? new Set([...excluding, ...refusedHere()]) : excluding;
+      const pick = (): ReturnType<typeof pickAccount> => pickAccount(left);
       return worker ? pickAndClaim(pick, context.ctx) : pick();
     },
     resolveAccount: (name) => {
@@ -2676,7 +2705,7 @@ export async function runInteractiveHotSwap(
     // Never a refusal to launch: see src/session/last-resort.ts. ccx is not the
     // authority on whether the server will serve a request, and being wrong
     // here costs the operator the whole session.
-    lastResort: (excluding) => startAnyway(new Set([...excluding, ...refusedHere()])),
+    lastResort: (excluding) => startAnyway(new Set([...excluding, ...refusedHere()])) ?? startAnyway(excluding),
     runSession: async (hotAccount, isContinue, runOptions) => {
       // A worker ended between launches starts nothing more.
       if (interruption?.exitCode != null) return { kind: 'ok', exitCode: interruption.exitCode };
@@ -2870,7 +2899,7 @@ export async function runInteractiveHotSwap(
       /** A move in place this launch is waiting to make while its Claude holds its locks, since when, and whether that has been said. */
       let moveWaiting: { account: string; since: number; said: boolean } | null = null;
       /** Since when the move a limit makes has found its Claude's locks taken. */
-      let reliefWaitingSince: number | null = null;
+      reliefWaitingSince = null;
       /** The move a limit started under the running Claude, until the limit is acted on. */
       let reliefMove: ReliefMove | null = null;
       const switchWatch = (restartBlocker: () => RestartBlocker | null): string | null => {
@@ -3048,7 +3077,6 @@ export async function runInteractiveHotSwap(
         // signed in again, or a renewal came back after the check had given up
         // on it. There is nothing left to move away from.
         const movedFor = opts.login ? loginMovedFor : null;
-        if (!opts.login) refusedLogins.served(capName);
         if (opts.relieve && movedFor !== null && !reliefMove && current && loginReplacedSince(current, movedFor)) {
           const on = current;
           refusedLogins.moves(-1);

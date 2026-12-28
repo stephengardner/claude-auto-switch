@@ -47,20 +47,36 @@ export interface Refusal {
   resetsAt?: number;
 }
 
+/** What is read of a record entry, for everything below. Nothing in it is taken for granted: its shape is Claude's to change. */
+interface Entry {
+  type?: unknown;
+  isSidechain?: unknown;
+  isApiErrorMessage?: unknown;
+  error?: unknown;
+  apiError?: unknown;
+  apiErrorStatus?: unknown;
+  apiErrorParams?: { rate_limit_info?: { rateLimitType?: unknown; resetsAt?: unknown } | null } | null;
+  origin?: { kind?: unknown } | null;
+  timestamp?: unknown;
+  message?: { model?: unknown; content?: unknown } | null;
+}
+const entryOf = (entry: unknown): Entry => (typeof entry === 'object' && entry !== null ? entry : {});
+/** When Claude recorded it, by Claude's clock in milliseconds; null when it does not say. */
+const timeOf = (e: Entry): number | null => {
+  const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+  return Number.isFinite(at) ? at : null;
+};
+const later = (a: number | null, b: number | null): number | null => (a === null || (b !== null && b > a) ? b : a);
+/** What Claude showed for it. */
+const textOf = (e: Entry): string =>
+  (Array.isArray(e.message?.content) ? (e.message.content as Array<{ text?: unknown } | null>) : [])
+    .map((c) => (typeof c?.text === 'string' ? c.text : ''))
+    .filter(Boolean)
+    .join('\n');
+
 /** The refusal in one record entry, or null when the entry is anything else. */
 export function refusalIn(entry: unknown): Refusal | null {
-  if (typeof entry !== 'object' || entry === null) return null;
-  const e = entry as {
-    type?: unknown;
-    isSidechain?: unknown;
-    isApiErrorMessage?: unknown;
-    error?: unknown;
-    apiError?: unknown;
-    apiErrorStatus?: unknown;
-    apiErrorParams?: { rate_limit_info?: { rateLimitType?: unknown; resetsAt?: unknown } | null } | null;
-    timestamp?: unknown;
-    message?: { content?: unknown };
-  };
+  const e = entryOf(entry);
   if (e.type !== 'assistant' || e.isApiErrorMessage !== true) return null;
   const error = typeof e.error === 'string' ? e.error : '';
   const status = typeof e.apiErrorStatus === 'number' ? e.apiErrorStatus : null;
@@ -69,20 +85,12 @@ export function refusalIn(entry: unknown): Refusal | null {
   const limitType = typeof limit?.rateLimitType === 'string' ? limit.rateLimitType : null;
   const resetsAt =
     typeof limit?.resetsAt === 'number' && Number.isFinite(limit.resetsAt) ? limit.resetsAt * 1000 : null;
-  const content = Array.isArray(e.message?.content) ? (e.message.content as unknown[]) : [];
-  const text = content
-    .map((c) =>
-      typeof (c as { text?: unknown })?.text === 'string' ? (c as { text: string }).text : '',
-    )
-    .filter(Boolean)
-    .join('\n');
-  const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
   return {
     error: error || 'rate_limit',
     apiError: typeof e.apiError === 'string' ? e.apiError : null,
     status,
-    text,
-    at: Number.isFinite(at) ? at : null,
+    text: textOf(e),
+    at: timeOf(e),
     sidechain: e.isSidechain === true,
     ...(limitType !== null ? { limitType } : {}),
     ...(resetsAt !== null ? { resetsAt } : {}),
@@ -109,27 +117,11 @@ export interface LoginRefusal {
  * is for the token endpoint to say.
  */
 export function signedOutIn(entry: unknown): LoginRefusal | null {
-  if (typeof entry !== 'object' || entry === null) return null;
-  const e = entry as {
-    type?: unknown;
-    isApiErrorMessage?: unknown;
-    error?: unknown;
-    apiErrorStatus?: unknown;
-    timestamp?: unknown;
-    message?: { content?: unknown };
-  };
+  const e = entryOf(entry);
   if (e.type !== 'assistant' || e.isApiErrorMessage !== true) return null;
   const error = typeof e.error === 'string' ? e.error : '';
   if (error !== 'authentication_failed' && error !== 'authentication_error' && e.apiErrorStatus !== 401) return null;
-  const content = Array.isArray(e.message?.content) ? (e.message.content as unknown[]) : [];
-  const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
-  return {
-    text: content
-      .map((c) => (typeof (c as { text?: unknown })?.text === 'string' ? (c as { text: string }).text : ''))
-      .filter(Boolean)
-      .join('\n'),
-    at: Number.isFinite(at) ? at : null,
-  };
+  return { text: textOf(e), at: timeOf(e) };
 }
 
 /**
@@ -139,17 +131,20 @@ export function signedOutIn(entry: unknown): LoginRefusal | null {
  * "human"` (measured, for a prompt typed into its pseudo-terminal).
  */
 function promptAtIn(entry: unknown): number | null {
-  if (typeof entry !== 'object' || entry === null) return null;
-  const e = entry as {
-    type?: unknown;
-    isSidechain?: unknown;
-    origin?: unknown;
-    timestamp?: unknown;
-  };
-  if (e.type !== 'user' || e.isSidechain === true) return null;
-  if ((e.origin as { kind?: unknown } | null | undefined)?.kind !== 'human') return null;
-  const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
-  return Number.isFinite(at) ? at : null;
+  const e = entryOf(entry);
+  return e.type === 'user' && e.isSidechain !== true && e.origin?.kind === 'human' ? timeOf(e) : null;
+}
+
+/**
+ * An answer to the main thread in one record entry: the model that gave it,
+ * and when. Null for anything else: a subagent's, and what Claude writes itself,
+ * a refusal included, whose model is "<synthetic>" (2.1.261 to 2.1.332).
+ */
+export function answerIn(entry: unknown): { model: string; at: number | null } | null {
+  const e = entryOf(entry);
+  const model = e.message?.model;
+  if (e.type !== 'assistant' || e.isSidechain === true || e.isApiErrorMessage === true) return null;
+  return typeof model === 'string' && model !== '' && model !== '<synthetic>' ? { model, at: timeOf(e) } : null;
 }
 
 /** Conversation `id`'s record under a Claude config folder, or null when there is none yet. */
@@ -251,7 +246,7 @@ function newLines(tail: Tail): string[] | null {
   return bytes.subarray(0, end).toString('utf8').split('\n');
 }
 
-function parsed(line: string): unknown {
+export function parsed(line: string): unknown {
   try {
     return JSON.parse(line);
   } catch {
@@ -296,9 +291,9 @@ export function refusalsSince(configDir: string, id: string, since: number): Ref
       const lines = body.toString('utf8').split('\n').reverse();
       for (const line of lines) {
         if (line.trim() === '') continue;
-        const entry = parsed(line) as { timestamp?: unknown } | null;
-        const at = typeof entry?.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
-        if (Number.isFinite(at) && at < since) return found;
+        const entry = parsed(line);
+        const at = timeOf(entryOf(entry));
+        if (at !== null && at < since) return found;
         if (!line.includes('"isApiErrorMessage":true')) continue;
         const refusal = refusalIn(entry);
         if (refusal && !refusal.sidechain && refusal.at !== null && refusal.at >= since) found.push(refusal);
@@ -321,6 +316,8 @@ export interface RecordNews {
    * read; null when none was. Claude's clock, in milliseconds.
    */
   promptAt: number | null;
+  /** The same for the newest answer to the main thread (answerIn). */
+  answeredAt: number | null;
   /**
    * Whether any subagent's record grew since the last look, or could not be
    * read. A subagent that is writing is running, whatever else can or cannot
@@ -365,6 +362,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
     readable,
     refusals: [],
     promptAt: null,
+    answeredAt: null,
     subagentsWrote: false,
     signedOut: null,
   });
@@ -404,6 +402,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
 
       const refusals: Refusal[] = [];
       let promptAt: number | null = null;
+      let answeredAt: number | null = null;
       let subagentsWrote = false;
       let signedOut: LoginRefusal | null = null;
       for (const line of lines) {
@@ -413,8 +412,9 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           if (refusal) refusals.push(refusal);
           signedOut = signedOutIn(entry) ?? signedOut;
         } else if (line.includes('"kind":"human"')) {
-          const at = promptAtIn(parsed(line));
-          if (at !== null && (promptAt === null || at > promptAt)) promptAt = at;
+          promptAt = later(promptAt, promptAtIn(parsed(line)));
+        } else if (line.includes('"type":"assistant"')) {
+          answeredAt = later(answeredAt, answerIn(parsed(line))?.at ?? null);
         }
       }
       for (const record of subagentRecords(subagentsDir(main.file, id))) {
@@ -437,7 +437,7 @@ export function createRefusalFollower(configDir: string, firstFromStart = false)
           signedOut = signedOutIn(entry) ?? signedOut;
         }
       }
-      return { readable: true, refusals, promptAt, subagentsWrote, signedOut };
+      return { readable: true, refusals, promptAt, answeredAt, subagentsWrote, signedOut };
     },
   };
 }
