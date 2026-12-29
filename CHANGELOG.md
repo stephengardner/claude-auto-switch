@@ -4,6 +4,94 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 semantic versioning.
 
+## [2.6.36]
+
+### Fixed
+
+- **A session signed out mid-run no longer sits there.** When Claude refused a
+  turn with "Please run /login", ccx moved the session only once the token
+  endpoint proved the login finished. Any other answer (the usage endpoint
+  asking it to wait, a busy lock, being offline) left it where it was, said
+  nothing, and looked again only when Claude failed another turn, so an
+  unattended session could sit signed out while other accounts had room. Now
+  one check of a few seconds decides. The account's newer stored login is
+  carried in when there is one; otherwise the login the session holds is
+  renewed, straight at the token endpoint when Claude said the token expired,
+  since the usage endpoint is often rate limited. When that works, Claude reads
+  its login again and the carry-on prompt is typed, so the session carries on
+  where it is. When the token endpoint refuses, the account leaves rotation and
+  the session moves in place to another account, as it does for a limit. When
+  nothing can be learned in time, it moves all the same, the account stays in
+  rotation, and its login is asked about again a few minutes later. A worker
+  takes the same answers by relaunch. Each outcome, with its reason, is in the
+  event log.
+- **A session is not passed round for it.** Until a turn is answered, ccx keeps
+  in mind which accounts were refused: one of them is gone back to only when it
+  holds another login or no other account is left, and a session moves off
+  logins it could learn nothing about at most once for each other account. After
+  that it stays where it is, and the event log says so. An answered turn clears
+  all of it, so a session open for days goes back to an account that has worked
+  since.
+- **A refusal is judged for the login it was about.** One recorded before this
+  Claude was started, or read again in an old conversation, renews no login and
+  moves no session. One that comes within 35 seconds of the login being renewed
+  or replaced, which is how long Claude may stay on the old one, is looked at
+  again when they are over, unless a prompt was taken meanwhile. The event log
+  has a line for each.
+- **A move for a refused login waits for whoever is typing.** With text in
+  Claude's input box that has not been sent, or a dialog open, and a key pressed
+  within the last minute, the session is left alone until they stop. If they
+  signed in again meanwhile, it stays on that login; if they close Claude, it
+  closes. Where the login turns out to work, a draft in the input box is never
+  relaunched over: it is left as it is, and the event log says that the login
+  works again.
+- **The accounts' logins are kept safe while it is decided.** A session's copy
+  that the token endpoint refused, or that is older than the login the account
+  holds, is never saved over the account's (the event log says
+  `stored-login-kept`), and a stored login already known to be refused is never
+  carried into a running session. A refresh token works a single time, so
+  sessions refused together renew the login they share once, in the account's
+  folder and under its lock, and the others take up the result. A renewal that
+  answers after the session has moved on is saved for its own account, and none
+  is written over a login signed in with while it was under way. A login only
+  the session holds is not left behind while something else is writing to
+  its account: the move is tried again. And when Claude is closed while a
+  renewal is under way, ccx says after three seconds what it is waiting for, up
+  to half a minute.
+- **A session started when every account looked out of room is carried on when
+  its login is refused**, where the whole run used to end.
+- **A saved login with no refresh token leaves rotation once it stops working.**
+  Nothing can renew such a login, and ccx said so ("no refresh token stored")
+  every five minutes, but never wrote it down where rotation looks, so a limit
+  moved a session onto it and every new session started on it, each refused on
+  every turn until somebody ran /login. Once its access token has expired or
+  been turned away it now counts as signed out everywhere a refused login does,
+  and comes back by itself when a new login is saved, or when its usage is
+  answered again a few minutes later. One whose access token still works is left
+  alone.
+- **A renewal whose save failed goes home with its own account.** ccx keeps such
+  a renewal beside the session's login and saves it a few seconds later. When
+  the session had moved to another account by then, it was put in the place of
+  that account's login, and saved as that account's when the session ended. One
+  save that failed as the session moved could lose it altogether. A session now
+  lets go of it only once its own account's folder holds it, read back. A folder
+  that does not take the login keeps the renewal beside it, to be saved from
+  there, and the event log says so; a move in place waits until it is saved.
+  Which of two logins is the newer is still judged by how long each says it
+  lasts, as before: a computer clock set back between two renewals can keep the
+  older one, and the next session on that account then asks for a sign-in.
+- **"Adopted the working one" is said only of a login that was checked.** A
+  session start whose stored login was dead took a live session's copy and
+  said it had adopted a working login before asking about it; that copy was
+  often as dead. The log now says what the check after it found: working,
+  dead too, or not checked.
+
+### Changed
+
+- `ccx history --json` gives `login-refused` as the reason of a move made in
+  place because Claude was refused for its login, and has two new reasons for
+  logins, `renewed-after-refusal` and `stored-login-kept`.
+
 ## [2.6.35]
 
 ### Added

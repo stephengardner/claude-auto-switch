@@ -9,6 +9,7 @@ import { forgetRefusals } from './dead-login-memo.js';
 import { credentialFileFingerprint, credentialPath, previousCredentialPath } from '../accounts/credential-vault.js';
 import { deadLoginReason } from './dead-login-store.js';
 import { sha256Fingerprint } from '../util/fingerprint.js';
+import { hasWorkingLogin } from '../accounts/account-login.js';
 
 const HOUR = 3600_000;
 
@@ -180,10 +181,25 @@ describe('a login the endpoint has already refused', () => {
         fetchImpl: jsonFetch(testCase.status, testCase.body),
       });
       expect(outcome.status, JSON.stringify(testCase)).toBe('needs-login');
+      // Said with it, for a caller that acts on the login being finished.
+      expect(outcome.unproven, JSON.stringify(testCase)).toBe(testCase.remembered ? undefined : true);
       // The durable half is the one that must be strict.
       expect(existsSync(path.join(ctx.env.CLAUDE_AUTO_SWITCH_HOME, 'dead-logins.json')), JSON.stringify(testCase))
         .toBe(testCase.remembered);
     }
+  });
+
+  it('never writes over a login signed in with while the endpoint was asked', async () => {
+    const dir = account({ accessToken: 'old', refreshToken: 'r-asked', expiresAt: now() - HOUR });
+    const file = path.join(dir, '.credentials.json');
+    const signedIn = JSON.stringify({ claudeAiOauth: { accessToken: 'new', refreshToken: 'r-signed-in', expiresAt: now() + HOUR } });
+    const answers = jsonFetch(200, { access_token: 'renewed', refresh_token: 'r-renewed', expires_in: 3_600 });
+    const fetchImpl = ((...args: Parameters<typeof fetch>) => {
+      writeFileSync(file, signedIn);
+      return answers(...args);
+    }) as typeof fetch;
+    expect((await refreshCredentialIfExpired(dir, { now, fetchImpl })).status).toBe('not-needed');
+    expect(readFileSync(file, 'utf8')).toBe(signedIn);
   });
 
   it('does NOT remember a transient failure, so a blip stays retryable', async () => {
@@ -415,6 +431,38 @@ describe('renewing a login something else may be renewing', () => {
     ]);
     expect(outcome).toMatchObject({ status: 'unavailable' });
     expect(existsSync(path.join(dir, CREDENTIALS_LOCK_DIR))).toBe(false);
+  });
+});
+
+describe('a login with no refresh token', () => {
+  beforeEach(() => forgetRefusals());
+  const scratch = () => ({ env: { CLAUDE_AUTO_SWITCH_HOME: mkdtempSync(path.join(tmpdir(), 'cas-no-refresh-')) } });
+
+  it('is written down as finished once its access token has expired, until a new login is saved', async () => {
+    // Nothing can renew it, so rotation must pass it over: a session moved
+    // onto one was refused on every turn until somebody ran /login.
+    const ctx = scratch();
+    const dir = account({ accessToken: 'only', expiresAt: now() - HOUR });
+    expect((await refreshCredentialIfExpired(dir, { now, ctx })).status).toBe('needs-login');
+    expect(hasWorkingLogin(dir, ctx)).toBe(false);
+    expect(deadLoginReason(credentialFileFingerprint(dir), ctx) ?? '').toMatch(/no refresh token stored/);
+    // Signing in again saves a new login, which nothing has refused.
+    writeFileSync(
+      credentialPath(dir),
+      JSON.stringify({ claudeAiOauth: { accessToken: 'new', refreshToken: 'r-new', expiresAt: now() + 8 * HOUR } }),
+      'utf8',
+    );
+    expect(hasWorkingLogin(dir, ctx)).toBe(true);
+  });
+
+  it('is left alone while its access token works, and written down once that token is turned away', async () => {
+    const ctx = scratch();
+    const dir = account({ accessToken: 'only', expiresAt: now() + 8 * HOUR });
+    await refreshCredentialIfExpired(dir, { now, ctx });
+    expect(hasWorkingLogin(dir, ctx)).toBe(true);
+    const outcome = await refreshCredentialIfExpired(dir, { now, ctx, renewRejected: sha256Fingerprint('only') });
+    expect(outcome.status).toBe('needs-login');
+    expect(hasWorkingLogin(dir, ctx)).toBe(false);
   });
 });
 

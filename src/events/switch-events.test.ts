@@ -118,6 +118,9 @@ describe('the moves in the event log, as values', () => {
       record('session-start', { account: 'a', continued: false }),
       record('capped', { account: 'a', reason: 'confirmed', resetAt: 5 }),
       record('cap-relief', { from: 'a', to: 'b' }),
+      // The same kind, for a turn refused for the login: not for want of room.
+      record('cap-relief', { from: 'b', to: 'a', login: 'finished' }),
+      record('cap-relief', { from: 'a', to: 'b', login: 'unknown' }),
       record('switch-request', { from: 'b', to: 'c', reason: 'proactive' }),
       record('move-pending', { from: 'b', to: 'c' }),
       record('switch', { from: 'b', to: 'c', reason: 'asked', targeted: true }),
@@ -129,6 +132,8 @@ describe('the moves in the event log, as values', () => {
       ['started', null, 'a', 'session-start'],
       ['ran-out', 'a', null, 'capacity'],
       ['moved', 'a', 'b', 'capacity'],
+      ['moved', 'b', 'a', 'login-refused'],
+      ['moved', 'a', 'b', 'login-refused'],
       ['move-asked', 'b', 'c', 'proactive'],
       ['move-waiting', 'b', 'c', 'asked'],
       ['moved', 'b', 'c', 'asked'],

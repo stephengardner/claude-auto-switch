@@ -559,6 +559,50 @@ describe('when every account looks spent', () => {
   });
 });
 
+describe('a login refused under a last resort', () => {
+  // Every account looks out of room, so 'a' is started anyway; then its login is refused.
+  const run = async (first: SessionOutcome) => {
+    const ran: Array<{ account: string; isContinue: boolean }> = [];
+    const deps: HotSwapDeps = {
+      nextAccount: (excluding) => (ran.length > 0 && !excluding.has('b') ? { name: 'b', dir: '/d/b' } : null),
+      resolveAccount: (name) => ({ name, dir: `/d/${name}` }),
+      lastResort: (excluding) =>
+        excluding.has('a') ? null : { account: { name: 'a', dir: '/d/a' }, message: 'starting on a' },
+      runSession: (account, isContinue) => {
+        ran.push({ account: account.name, isContinue });
+        return Promise.resolve(ran.length === 1 ? first : { kind: 'ok', exitCode: 0 });
+      },
+      markCapped: () => {},
+      notify: () => {},
+      report: () => {},
+    };
+    return { code: await runHotSwapSession(deps), ran };
+  };
+
+  it('carries the conversation on elsewhere when nothing could be learned about it, rather than ending the run', async () => {
+    const { code, ran } = await run({ kind: 'capped', exitCode: 1, unproven: true });
+    expect(code).toBe(0);
+    expect(ran).toEqual([
+      { account: 'a', isContinue: false },
+      { account: 'b', isContinue: true },
+    ]);
+  });
+
+  it('carries it on on the same account when that login works again', async () => {
+    const { code, ran } = await run({ kind: 'switch', exitCode: 0, switchTo: 'a' });
+    expect(code).toBe(0);
+    expect(ran).toEqual([
+      { account: 'a', isContinue: false },
+      { account: 'a', isContinue: true },
+    ]);
+  });
+
+  it('resumes the conversation, not a new one, when it was found finished in the middle of it', async () => {
+    const { ran } = await run({ kind: 'needs-login', exitCode: 1, midSession: true });
+    expect(ran[1]).toEqual({ account: 'b', isContinue: true });
+  });
+});
+
 describe('an unproven hold, which is a nudge rather than a verdict', () => {
   it('lets the account back in once the hold has lifted', async () => {
     // A hold lasts two minutes. Putting it in the permanent set excluded the

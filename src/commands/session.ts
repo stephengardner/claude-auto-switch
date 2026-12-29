@@ -48,9 +48,11 @@ import {
   type CapDecision,
   type CarryOnEvent,
   type RestartBlocker,
+  type SignedOutVerdict,
 } from '../launcher/pty-session.js';
 import { runHeadlessSession } from '../launcher/headless-session.js';
 import { openTerminalInput } from '../launcher/terminal-input.js';
+import { CARRY_ON_TIMING } from '../launcher/carry-on.js';
 import {
   notifyAccountSwitch,
   notifyTerminal,
@@ -98,6 +100,7 @@ import {
   resumePromptOff,
   START_PROMPT_MAX_CHARS,
   IN_PLACE_PROMPT,
+  LOGIN_IN_PLACE_PROMPT,
 } from '../session/resume-prompt.js';
 import { DEFAULT_RESUME_PROMPT } from '../config/config.schema.js';
 import { readConversation, readRunningModel, rememberReport } from '../session/claude-report.js';
@@ -109,14 +112,25 @@ import {
   sessionIdentityEmail,
   credentialFingerprint,
   credentialFingerprintSteps,
-  credentialFileFingerprint,
+  holdSameLoginSteps,
   hasUsableLogin,
   nudgeLoginReread,
 } from '../accounts/credential-vault.js';
-import { hasLogin, hasWorkingLogin } from '../accounts/account-login.js';
-import { askAboutLogin, isOnHold, reportFinishedLogin } from '../accounts/login-check.js';
+import { hasLogin, hasWorkingLogin, loginWasRejected } from '../accounts/account-login.js';
+import { forgetKeptRenewal, keepRenewal, saveKeptRenewalSteps } from '../accounts/kept-renewal.js';
+import {
+  askAboutLogin,
+  isOnHold,
+  nothingToAsk,
+  reportFinishedLogin,
+  type LoginCheck,
+  type LoginCheckDeps,
+} from '../accounts/login-check.js';
+import { renewHeldLogin } from '../accounts/held-login.js';
+import { createRefusedLogins } from '../accounts/refused-logins.js';
 import {
   propagateRenewal,
+  renewAndCarry,
   snapshotSharing,
   writeAndCarrySteps,
   type SharingSnapshot,
@@ -125,8 +139,11 @@ import { carryTargets } from '../accounts/duplicate-guard.js';
 import type { McpMode } from '../accounts/mcp-logins.js';
 import { parkMcpLoginsSteps } from '../accounts/mcp-park.js';
 import {
+  loginNotHomeSteps,
   pullProfileIntoSessionAsync,
   recoverLoginFromLiveSession,
+  savingWouldLoseSteps,
+  type PullResult,
 } from '../accounts/credential-sync.js';
 import {
   keychainBlocking,
@@ -162,8 +179,14 @@ import { HEALTHY_RUN, standingOf } from '../usage/runway.js';
 import { holdBackOf } from '../dashboard/rotation-settings.js';
 import { activateWithLease, finishWithLease } from '../session/handoff.js';
 import { ensureLoginUsable, readinessMessage } from '../session/preflight.js';
-import { renewalIsDue, refreshCredentialIfExpired, takeUpRenewal } from '../usage/oauth-refresh.js';
-import { probeUsage } from '../usage/limit-probe.js';
+import {
+  renewalIsDue,
+  refreshCredentialIfExpired,
+  takeUpRenewal,
+  type RefreshOutcome,
+} from '../usage/oauth-refresh.js';
+import { probeUsage, readOauthToken } from '../usage/limit-probe.js';
+import { sha256Fingerprint } from '../util/fingerprint.js';
 import { acquireLockDir, lockDirHeld, lockDirSteps, CREDENTIALS_LOCK_DIR } from '../claude/locks.js';
 import { logCredentialEvent, needsLoginReason } from '../accounts/credential-log.js';
 import { appendEvent, flushQueuedEvents, type EventDetail } from '../events/log.js';
@@ -200,6 +223,33 @@ const EDITOR_TAKE_UP_MS = 60_000;
 const MOVE_LOCK_WAIT_MS = 10_000;
 /** How soon a move a limit makes, which found the locks taken, is tried again. */
 const RELIEF_RETRY_MS = 200;
+/**
+ * The longest a turn refused for the login waits to hear about that login,
+ * leaving the rest of CHECK_BUDGET_MS to renew the login a move would go onto.
+ */
+const LOGIN_CHECK_MS = 7_000;
+/**
+ * When a login nothing could be learned about is asked about again, after the
+ * session was moved off it: this long, then twice as long each time, at most
+ * LOGIN_RECHECKS times.
+ */
+const LOGIN_RECHECK_MS = 5 * 60_000;
+const LOGIN_RECHECKS = 5;
+/** Claude saying the access token it was refused with had expired, in any of its wordings. */
+const SAYS_EXPIRED = /\bexpired\b/i;
+/** How long after Claude has gone ccx says what it still waits for. */
+const SAY_WAITING_MS = 3_000;
+
+/**
+ * What a turn refused for the login came to (askAfterRefusal): the login under
+ * Claude works again, carried in from the account, renewed, or accepted as it
+ * was; or another login took its place while it was asked about (`replaced`);
+ * or it is finished; or nothing could be learned, and why.
+ */
+type RefusedLoginAnswer = { state: 'carried' } | { state: 'replaced' } | LoginCheck;
+
+/** The login an account holds was the one to keep, so a session's copy was not saved over it. */
+class StoredLoginKept extends Error {}
 
 /**
  * A move under the running Claude that was not made, because its Claude holds
@@ -590,6 +640,23 @@ export async function runInteractiveHotSwap(
     liveConversationId ?? readConversation(sessionDir) ?? plannedConversationId;
   /** A fork's own first launch, kept to copy it again if the copy was never saved. */
   const forkLaunch = forksConversation(args) && conversation.id !== null ? { args, id: conversation.id } : null;
+  /**
+   * The prompt that tells a session stopped on a refused turn to carry on in
+   * place, when one is due, and whether a relaunch would hand it over instead
+   * (a run launched with a prompt of its own keeps that one: withResumePrompt).
+   * The default prompt says the session was restarted, which only a relaunch
+   * does, so in place it gets the wording for that; a prompt the session armed,
+   * or one the person set, is theirs and is typed as written.
+   */
+  const inPlaceCarryOn = (forLogin: boolean): { prompt: string; canRelaunch: boolean } | null => {
+    const carryOn = relaunchPrompt();
+    if (carryOn === null) return null;
+    const unchangedDefault = carryOn.source === 'default' && carryOn.prompt === DEFAULT_RESUME_PROMPT;
+    return {
+      prompt: !unchangedDefault ? carryOn.prompt : forLogin ? LOGIN_IN_PLACE_PROMPT : IN_PLACE_PROMPT,
+      canRelaunch: withResumePrompt(relaunchArgs(args, conversationId()), carryOn.prompt).applied,
+    };
+  };
 
   /**
    * True while Claude owns the screen. Anything ccx writes to stderr then lands
@@ -699,6 +766,19 @@ export async function runInteractiveHotSwap(
    * soon after can be the old login's (session/refused-turn).
    */
   let loginChangedAt = 0;
+  /** When the login under the running Claude was last found working after a refusal, and that Claude's start. */
+  let loginMendedAt = 0;
+  /** Since when the move for a refused turn has found a lock taken. */
+  let reliefWaitingSince: number | null = null;
+  let launchedAt = 0;
+  /**
+   * When this Claude can be counted on to have read the login it holds: at its
+   * start, or after that was replaced or mended, the wait before the carry-on prompt.
+   */
+  const loginReadBy = (): number => {
+    const changed = Math.max(loginChangedAt, loginMendedAt);
+    return changed > launchedAt ? changed + (context.carryOn?.pickupMs ?? CARRY_ON_TIMING.pickupMs) : launchedAt;
+  };
   /** Where another live Claude on a refusal's conversation is looked for: this session's folder, and every account's. */
   const writers: WriterLookup = {
     sessionDir,
@@ -892,7 +972,7 @@ export async function runInteractiveHotSwap(
     lockWaitMs?: number,
     mcp?: McpMode,
   ): SaveOutcome =>
-    runBlocking(saveBackSteps(account, confirmedOwner, keychainBlocking, lockWaitMs, mcp));
+    runBlocking(saveBackSteps(account, confirmedOwner, keychainBlocking, lockWaitMs, mcp, true));
   /**
    * A session that is ending parks its MCP sign-ins in `account`'s saved login
    * even when its Claude login is not one to save home (signed out, or not the
@@ -914,12 +994,23 @@ export async function runInteractiveHotSwap(
       );
     }
   };
+  const mayGoHome = (account: Account, confirmedOwner?: string | null) =>
+    decideSaveBack({
+      ...(confirmedOwner !== undefined ? { confirmedOwner } : {}),
+      sessionEmail: sessionIdentityEmail(sessionDir),
+      ...(account.email ? { accountEmail: account.email } : {}),
+      sessionIdentity: identityKey(sessionDir),
+      accountIdentity: identityKey(account.dir),
+      accountName: account.name,
+    });
   const saveBackSteps = function* (
     account: Account,
     confirmedOwner: string | null | undefined,
     io: KeychainIo,
     lockWaitMs?: number,
     mcp: McpMode = 'keep-target',
+    /** Nothing saves this copy later: written even when the account's lock stays taken, as the only one there is. */
+    lastChance = false,
   ): Steps<SaveOutcome> {
     // Nothing there to copy. A later tick may find one.
     try {
@@ -948,6 +1039,11 @@ export async function runInteractiveHotSwap(
       // poll would write either, until the file changes.
       return 'settled';
     }
+    // The account holds this very login: nothing to save, whoever has its lock.
+    if (yield* holdSameLoginSteps(sessionDir, account.dir, io)) {
+      if (mcp === 'park') yield* parkSessionMcpLogins(account, io);
+      return 'settled';
+    }
     // Identity guard. The session's config tracks whoever it is logged in as
     // right now, so if that is not this profile's account, writing the
     // credential back would put someone else's login into this profile. That is
@@ -958,14 +1054,7 @@ export async function runInteractiveHotSwap(
     // which can already be wrong by the time we look at it.
     // The decision itself lives in decideSaveBack, where it can be tested. It
     // was inline here, untested, and a gap in it went unnoticed for that reason.
-    const decision = decideSaveBack({
-      ...(confirmedOwner !== undefined ? { confirmedOwner } : {}),
-      sessionEmail: sessionIdentityEmail(sessionDir),
-      ...(account.email ? { accountEmail: account.email } : {}),
-      sessionIdentity: identityKey(sessionDir),
-      accountIdentity: identityKey(account.dir),
-      accountName: account.name,
-    });
+    const decision = mayGoHome(account, confirmedOwner);
     if (!decision.save) {
       // Log ONLY, never the screen, whoever owns it. This is ccx explaining an
       // internal decision the operator cannot act on mid-session, it can fire on
@@ -977,6 +1066,26 @@ export async function runInteractiveHotSwap(
       // only produce the same refusal, and re-asking is what froze the machine.
       return 'settled';
     }
+    // Whose it is says nothing about whether it works. The account's login may
+    // have been renewed or signed in again while this session was on its own
+    // copy, and that copy may be the very one just refused.
+    const keepStored = function* (why: string): Steps<SaveOutcome> {
+      logCredentialEvent(
+        {
+          account: account.name,
+          kind: 'refused',
+          reason: 'stored-login-kept',
+          detail: `${why}, so the stored one was left as it is`,
+        },
+        context.ctx,
+      );
+      if (mcp === 'park') yield* parkSessionMcpLogins(account, io);
+      return 'settled';
+    };
+    const wouldLose = (): Steps<string | null> => savingWouldLoseSteps(account, sessionDir, context.ctx, io);
+    const lost = yield* wouldLose();
+    if (lost !== null) return yield* keepStored(lost);
+    const waitForLock = lockWaitMs !== undefined ? { waitMs: lockWaitMs } : {};
     // The save and the carry are ONE call, so the snapshot cannot drift below
     // the write. This path matters more than the session-start one: it fires
     // every time a RUNNING Claude refreshes its own token, which is every few
@@ -990,18 +1099,30 @@ export async function runInteractiveHotSwap(
         carryTargets(account, accounts),
         // Keeps the account's previous credential as a rollback cushion.
         function* () {
-          yield* installCredentialSteps(account.dir, sessionCreds, io, { mcp });
+          // Asked again under the lock a renewal of the stored login is made
+          // under, since one may have finished since the look above.
+          const stored = yield* lockDirSteps(path.join(account.dir, CREDENTIALS_LOCK_DIR), waitForLock);
+          if (!stored.held && !stored.unusable && !lastChance) throw new LoginBusy();
+          try {
+            const now = yield* wouldLose();
+            if (now !== null) throw new StoredLoginKept(now);
+            yield* installCredentialSteps(account.dir, sessionCreds, io, { mcp });
+          } finally {
+            stored.release();
+          }
         },
         io,
         {
           // The editor's folder too, when it held the login this session's Claude just replaced.
           alsoInto: carryIntoEditor(context.ctx, account.dir),
           ...(lockWaitMs !== undefined
-            ? { lock: (dir: string) => lockDirSteps(path.join(dir, CREDENTIALS_LOCK_DIR), { waitMs: lockWaitMs }) }
+            ? { lock: (dir: string) => lockDirSteps(path.join(dir, CREDENTIALS_LOCK_DIR), waitForLock) }
             : {}),
         },
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof StoredLoginKept) return yield* keepStored(error.message);
+      if (error instanceof LoginBusy) return 'busy';
       // A local write failure, not a decision. It might not repeat, and giving
       // up here would leave a refreshed token unsaved until the process exits.
       return 'retry';
@@ -1061,6 +1182,12 @@ export async function runInteractiveHotSwap(
    * expensive.
    */
   let mirror = freshMirrorState();
+
+  /** The login in the session's folder came from the account, so it is not a change to mirror back. */
+  const settleMirror = (): void => {
+    const stamp = credStamp();
+    mirror = finishCheck(beginCheck(mirror, stamp), stamp, 'settled');
+  };
 
   /**
    * Copy a login Claude just refreshed back to the account's own folder.
@@ -1160,6 +1287,25 @@ export async function runInteractiveHotSwap(
   let pulling = false;
   /** The last pull, settled or not: the session's end waits for it before saving its login home. */
   let lastPull: Promise<unknown> = Promise.resolve();
+  /** What was said of a login its own account's folder did not take, until it does. */
+  let notHome = '';
+  /** Whether `account`'s own folder holds what this session has of its login, read back. What it does not is kept there. */
+  const isHomeSteps = function* (account: Account, io: KeychainIo): Steps<boolean> {
+    const left = mayGoHome(account).save ? yield* loginNotHomeSteps(account, sessionDir, context.ctx, io) : null;
+    const kept = left !== null && keepRenewal(account.dir, left.login, left.retired);
+    const said =
+      left && `this session's login could not be taken home to "${account.name}": its folder ` +
+      (kept ? 'keeps it beside its own, to be saved from there' : 'took no file either, so it may ask for a sign-in');
+    const data = { account: account.name, direction: 'home', kept };
+    if (said && said !== notHome) logEvent(said, { kind: 'credential-sync', data });
+    notHome = said ?? '';
+    return left === null;
+  };
+  const saidKeptSaved = (account: Account): void =>
+    logEvent("saved this session's renewed login, kept when its save failed", {
+      kind: 'credential-sync',
+      data: { account: account.name, direction: 'kept-renewal' },
+    });
   const pullRenewedLogin = (account: Account): void => {
     const now = Date.now();
     if (now - lastPullCheck < 5_000) return;
@@ -1169,10 +1315,7 @@ export async function runInteractiveHotSwap(
     void takeUpRenewal(sessionDir, { ctx: context.ctx, lockWaitMs: 0 }).then((kept) => {
       if (kept.state !== 'saved') return;
       nudgeLoginReread(sessionDir, new Date(), loginStore);
-      logEvent("saved this session's renewed login, kept when its save failed", {
-        kind: 'credential-sync',
-        data: { account: account.name, direction: 'kept-renewal' },
-      });
+      saidKeptSaved(account);
     });
     // A renewal, this session's or another ccx's, still to be carried into the editor's folder.
     void retryEditorCarries(context.ctx);
@@ -1199,10 +1342,9 @@ export async function runInteractiveHotSwap(
       .then(() => pullProfileIntoSessionAsync(account, sessionDir, context.ctx))
       .then((result) => {
         if (result !== 'pulled') return;
-        // What was just installed came FROM the profile, so it is not a change
-        // to mirror back; settling it here saves an identity lookup per pull.
-        const stamp = credStamp();
-        mirror = finishCheck(beginCheck(mirror, stamp), stamp, 'settled');
+        // What was just installed came FROM the profile; settling it here
+        // saves an identity lookup per pull.
+        settleMirror();
         logEvent(`the "${account.name}" login was renewed elsewhere; this session picked it up`, {
           kind: 'credential-sync',
           data: { account: account.name, direction: 'pull' },
@@ -1255,13 +1397,28 @@ export async function runInteractiveHotSwap(
           leaving: function* () {
             const leaving = current;
             if (!leaving || leaving.name === account.name) return;
+            // A renewal kept when its save failed goes home with this account's login. Left here, the next
+            // look would put it in the place of the login this move brings, and the session's end save it as
+            // that account's. So its file goes last, once that account's own folder holds it.
+            const kept = yield* saveKeptRenewalSteps(sessionDir, io, true);
+            if (kept.state === 'saved') saidKeptSaved(leaving);
             const temporary = how.temporary === true;
             // Both read only for a visit, the one case savesOnLeaving compares them.
             const sessionAt = temporary ? yield* readExpiresAtSteps(sessionCreds, io) : 0;
             const storedAt = temporary ? yield* readExpiresAtSteps(path.join(leaving.dir, CREDS), io) : 0;
-            if (savesOnLeaving({ temporary }, () => sessionAt, () => storedAt)) {
-              yield* saveBackSteps(leaving, undefined, io, how.underClaude ? 0 : undefined);
+            if (kept.state !== 'later' && savesOnLeaving({ temporary }, () => sessionAt, () => storedAt)) {
+              const wait = how.underClaude ? 0 : undefined;
+              // Half the time a refused turn's move waits, and it saves without the account's lock: a relaunch costs more.
+              const longEnough = Date.now() - (reliefWaitingSince ?? Infinity) >= (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS) / 2;
+              const saved = yield* saveBackSteps(leaving, undefined, io, wait, 'keep-target', !how.underClaude || longEnough);
+              // Not left behind unsaved: the move is tried again, as for Claude's own locks.
+              if (saved === 'busy') throw new LoginBusy();
             }
+            // Nor when a save failed, home or here, where the next login would not be taken either. A relaunch does
+            // not wait: what its account's folder keeps is saved from there.
+            const home = yield* isHomeSteps(leaving, io);
+            if (how.underClaude && (!home || kept.state === 'later')) throw new LoginBusy();
+            forgetKeptRenewal(sessionDir);
           },
           // What we just put there is by definition already in the profile, so it
           // is not a change to mirror back.
@@ -1388,26 +1545,41 @@ export async function runInteractiveHotSwap(
   };
 
   /**
-   * `renewBeforeMove`, tried again while something else is renewing the login
-   * right now, until `deadline`: a second session that met the same limit is
-   * often renewing it, and is done within a second. Meanwhile only the lock is
-   * looked at, every BUSY_RETRY_MS, and the whole renewal is tried again once
-   * it is let go: the whole one reads every profile's login, through a
-   * `security` process on macOS, on the thread that relays the terminal.
+   * A renewal of the login in `dirs`, tried again while something else is
+   * renewing that login right now, until `deadline`: a second session that met
+   * the same limit, or Claude itself, is often renewing it, and is done within
+   * a second. Meanwhile only the locks are looked at, every BUSY_RETRY_MS, and
+   * the whole renewal is tried again once they are let go: the whole one reads
+   * every profile's login, through a `security` process on macOS, on the
+   * thread that relays the terminal.
    */
-  const renewWhileBusy = async (account: Account, deadline: number): Promise<MoveRenewal> => {
-    const lock = path.join(account.dir, CREDENTIALS_LOCK_DIR);
+  const whileBusy = async <T>(
+    dirs: string[],
+    deadline: number,
+    attempt: () => Promise<T>,
+    busy: (result: T) => boolean,
+  ): Promise<T> => {
+    const locks = dirs.map((dir) => path.join(dir, CREDENTIALS_LOCK_DIR));
     for (;;) {
-      const result = await renewBeforeMove(account).catch(
-        (error: unknown): MoveRenewal => ({ ok: false, why: 'failed', detail: thrownReason(error) }),
-      );
-      if (result.ok || result.why !== 'busy') return result;
+      const result = await attempt();
+      if (!busy(result)) return result;
       do {
         if (Date.now() + BUSY_RETRY_MS >= deadline) return result;
         await new Promise((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
-      } while (lockDirHeld(lock));
+      } while (locks.some((lock) => lockDirHeld(lock)));
     }
   };
+  /** `renewBeforeMove`, tried again while something else is renewing that login (see whileBusy). */
+  const renewWhileBusy = (account: Account, deadline: number): Promise<MoveRenewal> =>
+    whileBusy(
+      [account.dir],
+      deadline,
+      () =>
+        renewBeforeMove(account).catch(
+          (error: unknown): MoveRenewal => ({ ok: false, why: 'failed', detail: thrownReason(error) }),
+        ),
+      (result) => !result.ok && result.why === 'busy',
+    );
 
   /** Why a renewal for a move did not happen, as the end of a sentence. */
   const renewalWithheld = (account: Account, result: Exclude<MoveRenewal, { ok: true }>): string =>
@@ -1568,32 +1740,456 @@ export async function runInteractiveHotSwap(
   const limitGate: RefusalGate = {
     held: () => hop.holding() || moveUnderWay(),
     ignores: (refusal) => hop.duringHop(refusal.at),
+    loginWait: (at) => {
+      const passed = hop.duringHop(at) || at < launchedAt;
+      const left = passed ? null : at < loginReadBy() ? Math.max(0, loginReadBy() - Date.now()) : 0;
+      if (left === 0) return 0;
+      const what =
+        left === null
+          ? 'before this Claude held the one it has now, so nothing is done about it'
+          : `just after ccx replaced or renewed it: looked at again in ${Math.ceil(left / 1000)} s, unless a prompt is taken or another conversation opened first`;
+      const data = { account: current?.name, outcome: passed ? 'passed-over' : 'waits' };
+      logEvent(`a turn was refused for its login ${what}`, { kind: 'signed-out-check', data });
+      return left;
+    },
+    // Not one from before the login was replaced or mended, which a visit to another account does too.
+    answered: (at) => {
+      if (at <= Math.max(loginChangedAt, loginMendedAt, launchedAt)) return;
+      refusedLogins.answered();
+      saidStayingOn = null;
+    },
+    unanswered: () => {
+      if (!saidUnanswered) logEvent("prompts are taken, but no answer can be seen in Claude's record of them", { kind: 'record-unread' });
+      saidUnanswered = true;
+    },
   };
+  /** Ask Anthropic about the login in `dir` (accounts/login-check), the way every check here does. */
+  const askLogin = (dir: string, deps: LoginCheckDeps = {}): Promise<LoginCheck> =>
+    askAboutLogin(dir, { ctx: context.ctx, ...(context.loginProbe ? { probe: context.loginProbe } : {}), ...deps });
+
+  /**
+   * Renewals a refused turn started, each until it has finished. One may still
+   * be waiting on the token endpoint when the session has moved on, or ended,
+   * and what it brings back is then the only copy of that login that works:
+   * ccx does not end before it is saved.
+   */
+  const renewalsUnderWay = new Set<Promise<unknown>>();
+  /** Those among them that write into this session's folder, which nothing else writes into meanwhile. */
+  const renewalsHere = new Set<Promise<unknown>>();
+  const underWay = <T>(work: Promise<T>, ...sets: Array<Set<Promise<unknown>>>): Promise<T> => {
+    for (const set of [renewalsUnderWay, ...sets]) {
+      set.add(work);
+      const done = (): void => void set.delete(work);
+      work.then(done, done);
+    }
+    return work;
+  };
+  const allFinished = async (set: Set<Promise<unknown>>): Promise<void> => {
+    if (set.size > 0) sayIfStillWaiting();
+    while (set.size > 0) await Promise.allSettled([...set]);
+  };
+  /** Claude has gone: said once, a moment later, if ccx is then still there for a login's sake. */
+  let waitingLine: NodeJS.Timeout | null = null;
+  const sayIfStillWaiting = (): void => {
+    waitingLine ??= setTimeout(() => {
+      if (renewalsUnderWay.size === 0) return;
+      const message = 'Claude has closed; waiting up to half a minute for Anthropic to answer about a login, so a renewed one is saved';
+      logEvent(message, { kind: 'renewal' });
+      err(`[ccx] ${message}`);
+    }, SAY_WAITING_MS);
+  };
+  const stopSaying = (): void => {
+    if (waitingLine) clearTimeout(waitingLine);
+    waitingLine = null;
+  };
+
+  /** What was refused for its login in this run (accounts/refused-logins). */
+  const refusedLogins = createRefusedLogins();
+  /** The accounts refused here that hold no login Claude has not been turned away with. */
+  const refusedHere = (): Set<string> =>
+    new Set(
+      accounts.filter((a) => refusedLogins.leavesOut(a.name, () => credentialFingerprint(a.dir))).map((a) => a.name),
+    );
+  const noteRenewed = (account: Account, outcome: { status: string }, dir = account.dir): void => {
+    if (outcome.status === 'refreshed') refusedLogins.renewed(account.name, credentialFingerprint(dir));
+  };
+
+  /**
+   * Renew the login `account` holds, for an access token just turned away, and
+   * carry it to the profiles that share it. Under the account's own lock,
+   * where every session on the account renews it.
+   */
+  const renewStored = async (account: Account, rejected: string): Promise<RefreshOutcome> => {
+    const { result, carried } = await underWay(
+      renewAndCarry(account, accounts, carryTargets(account, accounts), () =>
+        refreshCredentialIfExpired(account.dir, { ctx: context.ctx, lockWaitMs: 0, renewRejected: rejected }),
+      ),
+    );
+    noteRenewed(account, result);
+    if (result.status === 'refreshed' && !result.alreadyKnown) {
+      logCredentialEvent({ account: account.name, kind: 'renewed', reason: 'renewed-after-refusal' }, context.ctx);
+    } else if (result.status === 'needs-login' && !result.alreadyKnown) {
+      const detail = result.detail ?? 'renewal refused';
+      logCredentialEvent(
+        { account: account.name, kind: 'needs-login', detail, reason: needsLoginReason(detail, true) },
+        context.ctx,
+      );
+    }
+    announceCarried(account, carried);
+    return result;
+  };
+  /** Renew the login this session and `on` both hold, once for every session on that account (accounts/held-login). */
+  const renewHeld = async (on: Account, rejected: string) => {
+    const outcome = await underWay(
+      renewHeldLogin(on, sessionDir, {
+        ctx: context.ctx,
+        rejected,
+        renewStored: () => renewStored(on, rejected),
+        stillOn: () => current === on,
+      }),
+      renewalsHere,
+    );
+    // Not for a renewal of this copy alone, which its account has yet to get.
+    if (outcome.status === 'refreshed' && credentialFingerprint(on.dir) === credentialFingerprint(sessionDir)) {
+      settleMirror();
+    }
+    return outcome;
+  };
+
+  /**
+   * What a turn refused for this session's login comes to, asked of Anthropic
+   * by `deadline`. In this order, since each is cheaper and keeps more of the
+   * session than the next:
+   *
+   * 1. The account's stored login is newer than this session's copy (another
+   *    holder renewed it): carried in, renewed first when it is due.
+   * 2. The login Claude was refused with, renewed for the token it holds
+   *    (login-check's `refused`): where the account holds the same one, there,
+   *    once for every session on it.
+   * 3. This session's copy is finished, and the account's stored login is a
+   *    different one: asked about too, and carried in when it works, since
+   *    then only this copy was stale.
+   *
+   * `refused.login`: the fingerprint of the copy Claude was refused with, null
+   * when there was none left (Claude empties a login whose own renewal was
+   * refused); the account's is then put in its place here, and is the one this
+   * is about. Never throws: what went wrong is the reason it could not tell.
+   */
+  const askAfterRefusal = async (
+    on: Account,
+    said: { expired: boolean; late: boolean },
+    refused: { login: string | null },
+    deadline: number,
+  ): Promise<RefusedLoginAnswer> => {
+    // Past the deadline the session may be moving, or moved, onto another
+    // account, and a login put into its folder would be the old one's.
+    const inTime = (): boolean => Date.now() < deadline && current === on;
+    let carriedIn = false;
+    const carry = async (over: string | null): Promise<PullResult> => {
+      if (!inTime()) return 'skipped';
+      const result = await underWay(
+        pullProfileIntoSessionAsync(on, sessionDir, context.ctx, { refused: over }),
+        renewalsHere,
+      );
+      if (result === 'pulled') {
+        settleMirror();
+        carriedIn = true;
+      }
+      return result;
+    };
+    /** Renew the login in this session, for the access token Claude was refused with. */
+    const renewHere = (rejected: string): Promise<RefreshOutcome> =>
+      whileBusy(
+        [sessionDir, on.dir],
+        deadline,
+        async (): Promise<RefreshOutcome> => {
+          const shared = await renewHeld(on, rejected);
+          if (shared.status !== 'apart') return shared;
+          // The account holds another login: one that replaced this one
+          // meanwhile is carried in. Otherwise this copy is the only one of
+          // its kind, and is renewed where it is.
+          const carried = await carry(null);
+          if (carried === 'pulled') return { status: 'refreshed' };
+          if (carried === 'busy') return { status: 'busy', detail: 'something else is renewing this login' };
+          if (!inTime()) return { status: 'unavailable', detail: 'there was no time left to renew it' };
+          const alone = await underWay(
+            refreshCredentialIfExpired(sessionDir, { ctx: context.ctx, lockWaitMs: 0, renewRejected: rejected }),
+            renewalsHere,
+          );
+          noteRenewed(on, alone, sessionDir);
+          return alone;
+        },
+        (outcome) => outcome.status === 'busy',
+      );
+    // Its Claude was refused the long-lived token it was started with, which
+    // nothing here can renew, and the login in its folder is not what it uses.
+    if (tokenAccount !== null) {
+      return { state: 'unknown', detail: 'this session signs in with a long-lived token (ccx token), which ccx cannot check' };
+    }
+    try {
+      const newer = (await carry(null)) === 'pulled';
+      if (newer && refused.login === null) {
+        // Nothing said this one is newer than the login Claude emptied, and
+        // most likely it is that very one: asked about like it, below.
+        refused.login = credentialFingerprint(sessionDir);
+      } else if (newer) {
+        if (!renewalIsDue(sessionDir)) return { state: 'carried' };
+        const held = readOauthToken(sessionCreds);
+        const renewal = held ? await renewHere(sha256Fingerprint(held)) : null;
+        if (renewal?.status === 'needs-login' && !renewal.unproven) {
+          const detail = renewal.detail ?? 'the token endpoint refused it';
+          return { state: 'finished', detail, onHold: isOnHold(detail) };
+        }
+        // Not renewed here, for a reason the next renewal can get past: Claude
+        // renews a due login itself once it reads it.
+        return { state: 'carried' };
+      }
+      carriedIn = false;
+      const own = await askLogin(sessionDir, {
+        renew: (_dir, rejected) => renewHere(rejected),
+        refused: said,
+      });
+      if (carriedIn && own.state === 'renewed') return { state: 'carried' };
+      if (own.state !== 'finished') return own;
+      // The account's copy of the very login just refused (the same refresh
+      // token, or with none, the same access token): both are written down.
+      const here = credentialFingerprint(sessionDir);
+      if (here !== null && here === credentialFingerprint(on.dir)) return own;
+      const stored = await askLogin(on.dir, { renew: (_dir, rejected) => renewStored(on, rejected) });
+      if (stored.state === 'finished') return stored;
+      if (stored.state === 'unknown') {
+        return {
+          state: 'unknown',
+          detail: `this session's copy was refused, and the account's stored login could not be asked about (${stored.detail})`,
+        };
+      }
+      const carried = await carry(refused.login);
+      if (carried === 'pulled') return { state: 'carried' };
+      return {
+        state: 'unknown',
+        detail:
+          carried === 'busy'
+            ? "the account's stored login works, but Claude held this session's login, so it could not be carried in"
+            : "the account's stored login works, but it could not be carried into this session",
+      };
+    } catch (error) {
+      return { state: 'unknown', detail: `the check failed: ${thrownReason(error)}` };
+    }
+  };
+
+  /**
+   * Accounts whose login nothing could be learned about, each asked about
+   * again on a timer while the session runs, until there is an answer.
+   */
+  const loginRechecks = new Map<string, NodeJS.Timeout>();
+  /**
+   * Renew the login of an account asked about again, for the token its usage
+   * read turned away. The session has usually left the account, so the rule is
+   * the one for a login no session here is on (renewIdleLogin): not while
+   * another session, or the editor, may be using it. One the session is still
+   * on is its own to renew.
+   */
+  const renewLater = async (account: Account, rejected: string): Promise<RefreshOutcome> => {
+    const on = current;
+    if (on?.name === account.name) {
+      const outcome = await renewHeld(on, rejected);
+      if (outcome.status === 'refreshed') nudgeLoginReread(sessionDir, new Date(), loginStore);
+      return outcome.status === 'apart'
+        ? { status: 'unavailable', detail: 'this session holds another login of that account' }
+        : outcome;
+    }
+    const { refusal, renewal } = await underWay(
+      renewIdleLogin(account, accounts, context.ctx, {
+        renew: (dir) => refreshCredentialIfExpired(dir, { ctx: context.ctx, lockWaitMs: 0, renewRejected: rejected }),
+        ...(context.lookupOwner ? { lookupOwner: context.lookupOwner } : {}),
+      }),
+    );
+    if (refusal !== null) return { status: 'unavailable', detail: refusal };
+    noteRenewed(account, renewal);
+    return renewal;
+  };
+  const foundFinished = (detail: string): string =>
+    `${nothingToAsk(detail) ? 'nothing can renew it' : 'the token endpoint refused it'} (${detail})`;
+  const recheckLoginLater = (account: Account, attempt = 0): void => {
+    if (attempt === 0 && loginRechecks.has(account.name)) return;
+    const waitMs = (context.loginRecheckMs ?? LOGIN_RECHECK_MS) * 2 ** attempt;
+    const timer = setTimeout(() => {
+      const known = loginWasRejected(account.dir, context.ctx);
+      void askLogin(account.dir, { renew: (_dir, rejected) => renewLater(account, rejected) }).then((check) => {
+        const said = `asked about the "${account.name}" login again (${attempt + 1} of ${LOGIN_RECHECKS})`;
+        const data = { account: account.name, outcome: check.state, attempt: attempt + 1 };
+        if (check.state === 'unknown') {
+          if (attempt + 1 < LOGIN_RECHECKS) {
+            logEvent(`${said}, and still could not tell (${check.detail}); asking once more later`, {
+              kind: 'signed-out-check',
+              data,
+            });
+            recheckLoginLater(account, attempt + 1);
+            return;
+          }
+          loginRechecks.delete(account.name);
+          logEvent(
+            `${said}, and still could not tell (${check.detail}); stopped asking, so ` +
+              (known ? 'it stays out of rotation' : 'its next renewal or the next session start on it decides'),
+            { kind: 'signed-out-check', data },
+          );
+          return;
+        }
+        loginRechecks.delete(account.name);
+        if (check.state === 'finished') {
+          if (!known) reportFinishedLogin(account.name, check, context.ctx);
+          logEvent(`${said}: ${foundFinished(check.detail)}`, { kind: 'signed-out-check', data });
+          return;
+        }
+        logEvent(`${said}: ${check.state === 'renewed' ? 'renewing it worked' : 'it works'}`, {
+          kind: 'signed-out-check',
+          data,
+        });
+      });
+    }, waitMs);
+    timer.unref?.();
+    loginRechecks.set(account.name, timer);
+  };
+
   /**
    * A turn refused because the session's login no longer works ("Please run
-   * /login"): true only when the token endpoint says the login is finished, and
-   * then the session ends and carries on elsewhere. Claude saying it is not
-   * enough on its own: the session's copy may just be behind the account's.
-   *
-   * The session's own copy is asked first, since it is what Claude was refused
-   * with; renewing it, when that works, is all the session needed. Then the
-   * account's stored login, when it is a different one: if THAT works, the
-   * account is fine and only this copy is stale, which is not a reason to leave
-   * it. Never while away, for the reason given at `verifyCap`.
+   * /login"), decided within one bounded check (askAfterRefusal): the session
+   * carries on where it is once its login works again, and is otherwise moved
+   * in place to another account, as a limit moves it. Claude's word alone does
+   * not take the account out of rotation; only the token endpoint's refusal
+   * does. When nothing can be learned in time the session is moved all the
+   * same, the account is left in rotation, and its login is asked about again
+   * later. A login found working a moment ago that Claude is refused with once
+   * more is moved off, whatever Anthropic says of it now, so a prompt is never
+   * typed into a refusal, nor a worker relaunched into one, over and over.
+   * Until a turn is answered, a session moves off logins nothing could be
+   * learned about at most once for every other account.
+   * Never while away, for the reason given at `verifyCap`.
    */
-  const verifySignedOut = async (): Promise<boolean> => {
+  /** The refusal a move off its account is being made for: the login, by its fingerprint, and whether it followed a mend. */
+  let loginMovedFor: { login: string | null; again: boolean } | null = null;
+  /** The account the session was last said to stay on, refused as it is. */
+  let saidStayingOn: string | null = null;
+  let saidUnanswered = false;
+  /**
+   * Whether the session's folder now holds a login that may work in place of
+   * the `refused` one: the person signed in again, its Claude or another
+   * session renewed it, or a renewal came back late. Refused `again` after a
+   * mend, one this run renewed itself does not count: that is what was mended.
+   */
+  const loginReplacedSince = (on: Account, refused: { login: string | null; again: boolean }): boolean => {
+    const now = credentialFingerprint(sessionDir);
+    if (now === null || now === refused.login || (refused.again && !refusedLogins.isNews(on.name, now))) return false;
+    return hasUsableLogin(sessionDir) && !loginWasRejected(sessionDir, context.ctx);
+  };
+  /** The session carries on where it is, on a login just found working: its Claude is told to read it again. */
+  const carryOnWhereItIs = (on: Account): { prompt: string; canRelaunch: boolean; keepsDraft: true } | null => {
+    nudgeLoginReread(sessionDir, new Date(), loginStore);
+    loginMendedAt = Date.now();
+    refusedLogins.carriesOn(on.name);
+    saidStayingOn = null;
+    const carryOn = inPlaceCarryOn(true);
+    return carryOn && { ...carryOn, keepsDraft: true };
+  };
+  const checkSignedOut = async (text: string, at: number | null): Promise<SignedOutVerdict> => {
     const on = current;
-    if (hop.away() || !on) return false;
-    const ask = (dir: string) =>
-      askAboutLogin(dir, { ctx: context.ctx, ...(context.loginProbe ? { probe: context.loginProbe } : {}) });
-    const own = await ask(sessionDir);
-    if (own.state !== 'finished') return false;
-    if (credentialFileFingerprint(on.dir) !== credentialFileFingerprint(sessionDir)) {
-      const stored = await ask(on.dir);
-      if (stored.state !== 'finished') return false;
+    if (hop.away() || !on) return { kind: 'left' };
+    const refusedLogin = { login: credentialFingerprint(sessionDir), again: false };
+    /** It may be about the login before this one: what Claude said of it proves nothing, and Anthropic is asked. */
+    const late = at !== null && at < loginReadBy();
+    // With none left in the session, it was most likely the account's (see askAfterRefusal).
+    refusedLogin.again = refusedLogins.refused(on.name, refusedLogin.login ?? credentialFingerprint(on.dir), late);
+    const startedAt = Date.now();
+    const deadline = startedAt + LOGIN_CHECK_MS;
+    // Counted as a limit check is: nothing else moves the session meanwhile.
+    capChecks += 1;
+    let answer: RefusedLoginAnswer;
+    try {
+      answer = (await within(() => askAfterRefusal(on, { expired: !late && SAYS_EXPIRED.test(text), late }, refusedLogin, deadline), LOGIN_CHECK_MS)) ?? {
+        state: 'unknown',
+        detail: `no answer came within ${LOGIN_CHECK_MS / 1000} s`,
+      };
+    } finally {
+      capChecks -= 1;
     }
-    reportFinishedLogin(on.name, own, context.ctx);
-    return true;
+    const works = answer.state !== 'finished' && answer.state !== 'unknown';
+    if ((!works || refusedLogin.again) && loginReplacedSince(on, refusedLogin)) {
+      answer = { state: 'replaced' };
+    } else if (works && refusedLogin.again) {
+      answer = { state: 'unknown', detail: 'Claude was refused again with the login just found working' };
+    }
+    const refused = `a turn on "${on.name}" was refused for its login`;
+    if (answer.state !== 'finished' && answer.state !== 'unknown') {
+      const handOver = carryOnWhereItIs(on);
+      const how =
+        answer.state === 'carried'
+          ? "; carried the account's newer login into this session"
+          : answer.state === 'renewed'
+            ? "; renewed this session's copy of it"
+            : answer.state === 'replaced'
+              ? ', but this session has held another login since'
+              : ', but Anthropic accepts the login this session holds, and Claude was told to read it again';
+      logEvent(`${refused}${how}, so it carries on on "${on.name}" in place`, {
+        kind: 'signed-out-check',
+        data: { account: on.name, outcome: answer.state },
+      });
+      return { kind: 'working', account: on.name, ...(handOver ? { carryOn: handOver } : {}) };
+    }
+    if (answer.state === 'finished') reportFinishedLogin(on.name, answer, context.ctx);
+    if (answer.state === 'unknown' || nothingToAsk(answer.detail)) recheckLoginLater(on);
+    const later = `asking about it again in ${Math.max(1, Math.round((context.loginRecheckMs ?? LOGIN_RECHECK_MS) / 60_000))} min`;
+    const why =
+      answer.state === 'finished'
+        ? `${refused}, and ${foundFinished(answer.detail)}`
+        : `${refused}, and ccx could not tell whether that login works, because ${answer.detail}`;
+    const data = { account: on.name, outcome: answer.state, detail: answer.detail };
+    // A login nothing could be learned about may well work: with no other
+    // account to carry the session on, ending it would only lose it. And one
+    // moved once for each of its other accounts is not one a move will help.
+    const moved = refusedLogins.moves();
+    const staying =
+      answer.state === 'finished'
+        ? null
+        : moved > 0 && moved >= accounts.length - 1
+          ? `it has moved ${moved === 1 ? 'once' : `${moved} times`} for a refused login since a turn was answered`
+          : otherAccountFor(on.name)
+            ? null
+            : 'no other account can take this session';
+    if (staying !== null) {
+      if (saidStayingOn !== on.name) {
+        const stays = `so it stays on "${on.name}", ${later}`;
+        // With Claude closed meanwhile, there is no session left to stay anywhere.
+        notice(`${why}; ${staying}, ${waitingLine === null ? stays : 'and Claude has closed'}`, {
+          kind: 'signed-out-check',
+          data: { ...data, stayed: true },
+        });
+      }
+      saidStayingOn = on.name;
+      return { kind: 'left', stuck: true };
+    }
+    logEvent(
+      answer.state === 'finished'
+        ? `${why}; moving this session to another account`
+        : `${why}; moving this session to another account without marking "${on.name}" signed out, ${later}`,
+      { kind: 'signed-out-check', data },
+    );
+    refusedLogins.moves(1);
+    // Moved as a limit moves it (onCapConfirmed), off this account, onto one
+    // whose login can go under Claude: renewed first when that is all it needs.
+    limitMetOn = on.name;
+    limitedModel = undefined;
+    limitedResetAt = undefined;
+    capConfirmedAt = Date.now();
+    loginMovedFor = refusedLogin;
+    try {
+      await renewForRelief(CHECK_BUDGET_MS - (Date.now() - startedAt));
+    } catch (error) {
+      logEvent(`could not prepare this session's move after its login was refused: ${thrownReason(error)}`, {
+        kind: 'renewal',
+        data: { for: 'signed-out', ok: false },
+      });
+    }
+    return { kind: 'move', finished: answer.state === 'finished' };
   };
   /**
    * The check every limit goes through. Never while away: the login in the
@@ -1842,13 +2438,17 @@ export async function runInteractiveHotSwap(
           roomOfFromSnapshot(context.ctx, now, context.config.rotation, runningModel()),
         ),
       );
-    const roomy = withRoomOnRunningModel(healthy, now);
+    // One whose login was refused here comes after every other, but before ending the session.
+    const refused = refusedHere();
+    const roomy = withRoomOnRunningModel(healthy.filter((a) => !refused.has(a.name)), now);
     if (roomy) return { account: roomy, anyway: null };
-    const setAside = setAsideNow();
-    if (pickAccount(new Set([capName, ...setAside, ...deadLogins()]), { quiet: true }) !== null) return null;
-    const guess = startAnyway(new Set([capName, ...setAside, ...seenOutNow(now)]), canTake);
+    const setAside = [capName, ...setAsideNow(), ...refused];
+    if (pickAccount(new Set([...setAside, ...deadLogins()]), { quiet: true }) !== null) return null;
+    const guess = startAnyway(new Set([...setAside, ...seenOutNow(now)]), canTake);
     const account = guess ? accounts.find((a) => a.name === guess.account.name) : undefined;
-    return guess && account ? { account, anyway: guess.message } : null;
+    if (guess && account) return { account, anyway: guess.message };
+    const last = otherAccountFor(capName) ? null : withRoomOnRunningModel(healthy, now);
+    return last && { account: last, anyway: null };
   };
 
   /**
@@ -1898,6 +2498,20 @@ export async function runInteractiveHotSwap(
       modelOnly: inPlace ? null : modelOnlyLimit(loadLedger(context.ctx), Date.now()),
       ...(inPlace ? { inPlace: true } : {}),
     });
+
+  /**
+   * Whether a relaunch could carry this session on anywhere but `name`, whose
+   * login nothing could be learned about, as the swap loop would choose. Not
+   * onto another refused here, nor onto one this session has seen run out:
+   * those would only send it back.
+   */
+  const otherAccountFor = (name: string): boolean => {
+    const excluding = new Set([name, ...refusedHere(), ...setAsideNow(), ...deadLogins()]);
+    return (
+      pickAccount(excluding, { quiet: true }) !== null ||
+      startAnyway(new Set([...excluding, ...seenOutNow(Date.now())])) !== null
+    );
+  };
 
   // Claim the operator's keyboard once for the whole run; every session in the
   // swap loop borrows it, so terminal mode is never toggled mid-swap.
@@ -2108,7 +2722,10 @@ export async function runInteractiveHotSwap(
       // An ended worker picks and claims nothing more: the start that follows
       // ends the run, whatever account it is handed.
       if (interruption?.exitCode != null) return { name: current?.name ?? '', dir: current?.dir ?? '' };
-      return worker ? pickAndClaim(() => pickAccount(excluding), context.ctx) : pickAccount(excluding);
+      // As reliefPlan: one whose login was refused here after every other.
+      const left = otherAccountFor(current?.name ?? '') ? new Set([...excluding, ...refusedHere()]) : excluding;
+      const pick = (): ReturnType<typeof pickAccount> => pickAccount(left);
+      return worker ? pickAndClaim(pick, context.ctx) : pick();
     },
     resolveAccount: (name) => {
       const a = accounts.find((x) => x.name === name);
@@ -2124,7 +2741,7 @@ export async function runInteractiveHotSwap(
     // Never a refusal to launch: see src/session/last-resort.ts. ccx is not the
     // authority on whether the server will serve a request, and being wrong
     // here costs the operator the whole session.
-    lastResort: (excluding) => startAnyway(excluding),
+    lastResort: (excluding) => startAnyway(new Set([...excluding, ...refusedHere()])) ?? startAnyway(excluding),
     runSession: async (hotAccount, isContinue, runOptions) => {
       // A worker ended between launches starts nothing more.
       if (interruption?.exitCode != null) return { kind: 'ok', exitCode: interruption.exitCode };
@@ -2154,8 +2771,11 @@ export async function runInteractiveHotSwap(
       // this account yet, and a login that is genuinely finished is named, with
       // the command that fixes it, rather than turning into Claude saying you are
       // logged out for no visible reason.
-      const checkReadiness = () =>
-        ensureLoginUsable({
+      /** Whether the last check's usage read was answered, which says the token in it is accepted. */
+      const lastRead = { answered: false };
+      const checkReadiness = () => {
+        lastRead.answered = false;
+        return ensureLoginUsable({
           hasLogin: () => hasLogin(account.dir),
           renewalDue: () => !editorHoldsNewer && renewalIsDue(account.dir),
           // Before Claude starts, nothing is relayed, so this one may wait for the lock.
@@ -2170,9 +2790,12 @@ export async function runInteractiveHotSwap(
             if (editorHoldsNewer) return null;
             const probe =
               context.loginProbe ?? ((file: string) => probeUsage(file, fetch, PREFLIGHT_PROBE_MS));
-            return (await probe(path.join(account.dir, CREDS))).rejected?.token ?? null;
+            const read = await probe(path.join(account.dir, CREDS));
+            lastRead.answered = read.verdict !== 'unknown';
+            return read.rejected?.token ?? null;
           },
         });
+      };
       let readiness = await checkReadiness();
       if (readiness.state === 'needs-login') {
         // The stored login is dead, but a LIVE session of this account may be
@@ -2182,15 +2805,27 @@ export async function runInteractiveHotSwap(
         // starting normally and demanding a sign-in the operator does not owe.
         const recovered = recoverLoginFromLiveSession(account, sessionDir, context.ctx);
         if (recovered.recovered) {
+          readiness = await checkReadiness();
+          // Said as the check found it: an idle session's copy can be as dead as the stored one.
+          const from = `its live session (pid ${recovered.fromPid})`;
+          const checked = readiness.state === 'renewed' || (readiness.state === 'ready' && lastRead.answered);
           logEvent(
-            `the stored "${account.name}" login was dead; adopted the working one from ` +
-              `its live session (pid ${recovered.fromPid})`,
+            readiness.state === 'needs-login'
+              ? `the stored "${account.name}" login was dead, and so was the copy ${from} holds (${readiness.detail})`
+              : checked
+                ? `the stored "${account.name}" login was dead; adopted the working one from ${from}`
+                : `the stored "${account.name}" login was dead; took the copy ${from} holds, which could not be ` +
+                  `checked (${readiness.state === 'unknown' ? readiness.detail : 'its usage could not be read'})`,
             {
               kind: 'credential-sync',
-              data: { account: account.name, direction: 'recover', fromPid: recovered.fromPid },
+              data: {
+                account: account.name,
+                direction: 'recover',
+                fromPid: recovered.fromPid,
+                checked: readiness.state === 'needs-login' ? 'dead' : checked ? 'works' : 'unchecked',
+              },
             },
           );
-          readiness = await checkReadiness();
         }
       }
       if (readiness.state === 'renewed') {
@@ -2300,7 +2935,7 @@ export async function runInteractiveHotSwap(
       /** A move in place this launch is waiting to make while its Claude holds its locks, since when, and whether that has been said. */
       let moveWaiting: { account: string; since: number; said: boolean } | null = null;
       /** Since when the move a limit makes has found its Claude's locks taken. */
-      let reliefWaitingSince: number | null = null;
+      reliefWaitingSince = null;
       /** The move a limit started under the running Claude, until the limit is acted on. */
       let reliefMove: ReliefMove | null = null;
       const switchWatch = (restartBlocker: () => RestartBlocker | null): string | null => {
@@ -2428,8 +3063,9 @@ export async function runInteractiveHotSwap(
           if (!waiting.said && Date.now() - waiting.since >= (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS)) {
             waiting.said = true;
             notice(
-              `the move to "${target.name}" is waiting: Claude in this session is using its login, so this session ` +
-                `stays on "${from}" until it lets go, and ccx moves it then`,
+              `the move to "${target.name}" is waiting: ` +
+                (notHome ? `"${from}" did not take this session's login` : 'Claude in this session is using its login') +
+                `, so this session stays on "${from}" until it ${notHome ? 'does' : 'lets go'}, and ccx moves it then`,
               switchDetail.waiting(from, target.name, request?.reason ?? 'asked'),
             );
           }
@@ -2469,16 +3105,31 @@ export async function runInteractiveHotSwap(
        */
       const onCapConfirmed = (hit: { reason?: string; resetAt?: number }, opts: CapContext): CapDecision => {
         // Whose limit it is was settled when it was confirmed (see limitMetOn).
+        // For a turn refused for the login, the account whose login it was.
         const capName = limitMetOn ?? capOwner ?? current?.name ?? account.name;
         const confirmedAt = capConfirmedAt;
         capConfirmedAt = null;
 
-        const carryOn = relaunchPrompt();
-        // Whether a relaunch would hand the prompt over at all: a run launched
-        // with a prompt of its own keeps that one (see withResumePrompt).
-        const relaunchDelivers =
-          carryOn !== null &&
-          withResumePrompt(relaunchArgs(args, conversationId()), carryOn.prompt).applied;
+        // The login it was to move for has been replaced meanwhile: somebody
+        // signed in again, or a renewal came back after the check had given up
+        // on it. There is nothing left to move away from.
+        const movedFor = opts.login ? loginMovedFor : null;
+        if (opts.relieve && movedFor !== null && !reliefMove && current && loginReplacedSince(current, movedFor)) {
+          const on = current;
+          refusedLogins.moves(-1);
+          limitMetOn = null;
+          loginMovedFor = null;
+          reliefWaitingSince = null;
+          logEvent(`this session holds another login than the one just refused, so it carries on on "${on.name}" in place`, {
+            kind: 'signed-out-check',
+            data: { account: on.name, outcome: 'replaced' },
+          });
+          const prompt = carryOnWhereItIs(on);
+          return { kind: 'relieved', account: on.name, ...(prompt ? { carryOn: prompt } : {}) };
+        }
+
+        const carryOn = inPlaceCarryOn(opts.login !== undefined);
+        const relaunchDelivers = carryOn?.canRelaunch ?? false;
         // A session stopped on the limit, with a prompt due that cannot be typed
         // into this Claude, is relaunched as before: left in place it would sit
         // idle, exactly the stall the prompt exists to end. One whose subagent
@@ -2562,7 +3213,9 @@ export async function runInteractiveHotSwap(
               // relaunched instead once that has gone on too long.
               const now = Date.now();
               reliefWaitingSince ??= now;
-              if (now - reliefWaitingSince < (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS)) {
+              // Or ccx holds it itself, renewing the login: waited out, since the
+              // session either stays with what that brings or leaves it saved.
+              if (renewalsHere.size > 0 || now - reliefWaitingSince < (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS)) {
                 capConfirmedAt = confirmedAt;
                 return { kind: 'retry', afterMs: RELIEF_RETRY_MS };
               }
@@ -2581,7 +3234,9 @@ export async function runInteractiveHotSwap(
         // recordCap twice (a duplicate event, and worse, a second call can cap the
         // believed account after the first cleared the unregistered-identity
         // guard). limitedModel/limitedResetAt scope it to a model when model-only.
-        if (relievedTo !== null || opts.switching) {
+        // A login refused is no limit: the token endpoint's refusal is already
+        // written down where rotation looks, and an unanswered one is not to be.
+        if (!opts.login && (relievedTo !== null || opts.switching)) {
           capUnregisteredEmail = unregistered;
           // From the session's poll, which relays Claude's terminal.
           recordCap(capName, hit.reason ?? 'usage cap', hit.resetAt, { blocking: false });
@@ -2620,37 +3275,40 @@ export async function runInteractiveHotSwap(
           setActive(relievedTo.name, context.ctx);
           void moveEditorToActive(context, { session: true });
         }
+        const why =
+          opts.login === 'finished'
+            ? `"${capName}" was signed out`
+            : opts.login === 'unknown'
+              ? `ccx could not tell whether the "${capName}" login works`
+              : `"${capName}" hit its limit`;
         notice(
           anyway !== null
-            ? `"${capName}" hit its limit, and ${anyway}`
-            : `"${capName}" hit its limit; moved this session to "${relievedTo.name}" in place (no restart)`,
+            ? `${why}, and ${anyway}`
+            : `${why}; moved this session to "${relievedTo.name}" in place (no restart)`,
         );
         notifyAccountSwitch(relievedTo.name, 'switched in place');
-        logEvent(`seamless cap relief: ${capName} -> ${relievedTo.name}`, {
-          kind: 'cap-relief',
-          data: {
-            from: capName,
-            to: relievedTo.name,
-            ...(anyway !== null ? { everyAccountLookedOut: true } : {}),
-            ...(opts.sidechain ? { metBy: 'subagent' } : {}),
+        logEvent(
+          opts.login
+            ? `moved this session in place after a turn refused for its login: ${capName} -> ${relievedTo.name}`
+            : `seamless cap relief: ${capName} -> ${relievedTo.name}`,
+          {
+            kind: 'cap-relief',
+            data: {
+              from: capName,
+              to: relievedTo.name,
+              ...(opts.login ? { login: opts.login } : {}),
+              ...(anyway !== null ? { everyAccountLookedOut: true } : {}),
+              ...(opts.sidechain ? { metBy: 'subagent' } : {}),
+            },
           },
-        });
-        if (carryOn === null) return { kind: 'relieved', account: relievedTo.name };
+        );
         // Handed over even when this Claude cannot be typed into. A session
         // moved on a subagent's refusal has not stopped, but its main thread
         // can still be refused by a request already on its way, and then it is
         // stalled with nothing to tell it so: the prompt is what gets it
         // relaunched in that case.
-        //
-        // The default says the session was restarted, which is what a relaunch
-        // does. In place it gets the wording for that; a prompt the session
-        // armed, or one the person set, is theirs and is typed as written.
-        const unchangedDefault = carryOn.source === 'default' && carryOn.prompt === DEFAULT_RESUME_PROMPT;
-        return {
-          kind: 'relieved',
-          account: relievedTo.name,
-          carryOn: { prompt: unchangedDefault ? IN_PLACE_PROMPT : carryOn.prompt, canRelaunch: relaunchDelivers },
-        };
+        if (carryOn === null) return { kind: 'relieved', account: relievedTo.name };
+        return { kind: 'relieved', account: relievedTo.name, carryOn };
       };
       /** What became of a prompt typed into the live session, for `ccx history`. */
       const onCarryOn = (event: CarryOnEvent): void => {
@@ -2679,10 +3337,11 @@ export async function runInteractiveHotSwap(
         switchWatch,
         onTick,
         verifyCap,
-        verifySignedOut,
+        verifySignedOut: checkSignedOut,
         limitGate,
         onCapConfirmed,
         onCarryOn,
+        onExited: sayIfStillWaiting,
         currentAccount: () => current?.name ?? account.name,
         ...(context.blockedWatch ? { blockedWatch: context.blockedWatch } : {}),
         ...(context.carryOn ? { carryOnTiming: context.carryOn } : {}),
@@ -2717,6 +3376,7 @@ export async function runInteractiveHotSwap(
         // until Claude says it.
         const launched = forksConversation(childArgs) ? null : conversationIdIn(childArgs);
         if (launched) rememberReport(sessionDir, { id: launched });
+        launchedAt = Date.now();
         if (!worker) return runPtySession({ ...base, args: childArgs });
         // Ended: nothing starts, and what the last launch printed stays as it was.
         if (interruption?.exitCode != null) {
@@ -2731,7 +3391,7 @@ export async function runInteractiveHotSwap(
           switchWatch,
           onTick,
           verifyCap,
-          verifySignedOut,
+          verifySignedOut: checkSignedOut,
           limitGate,
           ...(runOptions?.ignoreLimits ? { ignoreLimits: nowhereToGo } : {}),
           ...(stdin !== undefined ? { stdin } : {}),
@@ -2769,6 +3429,10 @@ export async function runInteractiveHotSwap(
         } finally {
           // A move under way finishes before anything after Claude acts on the account.
           while (moving) await moving;
+          // So does a renewal that writes into this session's folder: the next
+          // launch may put another account's login there.
+          await allFinished(renewalsHere);
+          stopSaying();
           watch.stop();
           if (keychainWatch === watch) keychainWatch = null;
           capConfirmedAt = null;
@@ -2981,6 +3645,7 @@ export async function runInteractiveHotSwap(
   // No more sessions will run: stop watching usage and restore the terminal.
   proactive.stop();
   usageWatch.stop();
+  for (const timer of loginRechecks.values()) clearTimeout(timer);
   // Drop this session's own per-session switch request so it cannot outlive the
   // run and be read by a later session that reuses this pid. Startup clears it
   // too; this just keeps the folder from collecting files between runs.
@@ -3018,6 +3683,8 @@ export async function runInteractiveHotSwap(
   // login lacks is pulled in, as a tick would: a usage refresh may have saved
   // one there since the last. A signed-out session saves nothing over it.
   await lastPull;
+  await allFinished(renewalsUnderWay);
+  stopSaying();
   await takeUpRenewal(sessionDir, { ctx: context.ctx });
   // Set only inside callbacks, which the compiler does not see, so it would
   // take `current` for the null it started as.
@@ -3030,7 +3697,9 @@ export async function runInteractiveHotSwap(
   }
   finishWithLease(announced, {
     saveBack: () => {
-      if (current) saveBack(current, undefined, undefined, 'park');
+      if (!current) return;
+      saveBack(current, undefined, undefined, 'park');
+      runBlocking(isHomeSteps(current, keychainBlocking));
     },
     releaseLease: (name) => releaseLease(name, context.ctx),
   });

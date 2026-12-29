@@ -7,9 +7,11 @@ import {
   writeCredentialSteps,
 } from '../accounts/credential-storage.js';
 import {
+  credentialFingerprintSteps,
   credentialPath,
   isUsableCredentialSteps,
   previousCredentialPath,
+  refreshTokenOf,
 } from '../accounts/credential-vault.js';
 import { keychainBlocking, keychainOnTimers, type KeychainIo } from '../accounts/keychain-view.js';
 import {
@@ -52,6 +54,9 @@ import type { PathCtx } from '../config/paths.js';
  * rather than mutating anything.
  */
 
+/** A login nothing can renew: whatever is said of it, the token endpoint was not asked. */
+export const NO_REFRESH_TOKEN = 'no refresh token stored';
+
 const TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 /** Renew this far ahead of expiry so a session never starts on a dying token. */
@@ -72,6 +77,12 @@ export interface RefreshOutcome {
    * instead of on every check.
    */
   alreadyKnown?: true;
+  /**
+   * With `needs-login`: nothing says that the login is finished, so nothing was
+   * written down about it. The request was turned away without a word on the
+   * refresh token itself, or there is none and the access token still has time.
+   */
+  unproven?: true;
 }
 
 interface OauthBlock {
@@ -238,7 +249,8 @@ function* renewWithEditorSteps(
   if (!lock.held) return { status: 'busy', detail: 'your editor is renewing this login' };
   try {
     const outcome = yield* renewUnderLockSteps(accountDir, options);
-    if (outcome.status === 'refreshed') {
+    // Not needed any more: somebody signed in meanwhile, and the editor still holds the login that retired.
+    if (outcome.status === 'refreshed' || outcome.status === 'not-needed') {
       try {
         const renewal = yield* readCredentialSteps(credentialPath(accountDir), keychainOnTimers);
         yield* replaceFolderLoginSteps(editor, retired, renewal, keychainOnTimers);
@@ -314,7 +326,6 @@ function* assessSteps(
   if (!oauth || typeof oauth !== 'object') {
     return { renew: false, outcome: { status: 'unavailable', detail: 'not an oauth login' } };
   }
-  if (!oauth.refreshToken) return { renew: false, outcome: { status: 'needs-login', detail: 'no refresh token stored' } };
 
   // A dead grant stays dead until this file changes, and only signing in again
   // changes it. Asking the token endpoint a second time cannot get a different
@@ -347,10 +358,27 @@ function* assessSteps(
 
   const expiresAt = typeof oauth.expiresAt === 'number' ? oauth.expiresAt : 0;
   const turnedAway = rejected !== undefined && !!oauth.accessToken && sha256Fingerprint(oauth.accessToken) === rejected;
+  const refreshToken = refreshTokenOf(oauth);
+  if (refreshToken === null) {
+    // Nothing can renew it, so once its access token is gone, has expired by
+    // its own stored time, or was just turned away, it is as finished as a
+    // refused grant, and written down the same way, which is what takes it out
+    // of rotation. While that token still works it is left to work.
+    const lapsed = !oauth.accessToken || turnedAway || (expiresAt > 0 && expiresAt <= now());
+    if (!lapsed) {
+      return { renew: false, outcome: { status: 'needs-login', detail: NO_REFRESH_TOKEN, unproven: true } };
+    }
+    const detail = `${NO_REFRESH_TOKEN}, and its access token ${
+      turnedAway ? 'was turned away' : oauth.accessToken ? 'has expired' : 'is empty'
+    }`;
+    rememberRefused(identity, detail);
+    if (ctx) rememberDeadLogin(identity, detail, ctx);
+    return { renew: false, outcome: { status: 'needs-login', detail } };
+  }
   if (expiresAt > now() + EXPIRY_BUFFER_MS && oauth.accessToken && !turnedAway) {
     return { renew: false, outcome: { status: 'not-needed' } };
   }
-  return { renew: true, raw, auth: oauth, refreshToken: oauth.refreshToken, identity };
+  return { renew: true, raw, auth: oauth, refreshToken, identity };
 }
 
 /** Renew a login found due for renewal: under its lock, having read it again there. */
@@ -457,7 +485,8 @@ async function performRenewal(
         // Written down as well, so a later process knows before it acts.
         if (ctx) rememberDeadLogin(identity, detail, ctx);
       }
-      return { status: dead ? 'needs-login' : 'unavailable', detail };
+      if (!dead) return { status: 'unavailable', detail };
+      return { status: 'needs-login', detail, ...(refreshTokenRejected ? {} : { unproven: true }) };
     }
 
     let payload: { access_token?: string; refresh_token?: string; expires_in?: number };
@@ -467,6 +496,10 @@ async function performRenewal(
       return { status: 'unavailable', detail: `unreadable token response: ${(err as Error).message}` };
     }
     if (!payload.access_token) return { status: 'unavailable', detail: 'token response had no access token' };
+
+    // Signed in again here while the endpoint was asked: that login is the newer one, and is left alone.
+    const since = await runOnTimers(credentialFingerprintSteps(accountDir, keychainOnTimers));
+    if (since !== null && since !== sha256Fingerprint(refreshToken)) return { status: 'not-needed' };
 
     const updated: Record<string, unknown> = {
       ...raw,

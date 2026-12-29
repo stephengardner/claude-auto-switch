@@ -88,7 +88,10 @@ export const FAKE_ENV = [
   'FAKE_CLAUDE_SESSION_RECORD',
   'FAKE_CLAUDE_TRANSCRIPT',
   'FAKE_CLAUDE_REFUSE_AFTER_MS',
+  'FAKE_CLAUDE_REFUSE_AGAIN_AFTER_MS',
+  'FAKE_CLAUDE_REFUSAL_AGE_MS',
   'FAKE_CLAUDE_REFUSE_WHEN',
+  'FAKE_CLAUDE_BEFORE_REFUSAL',
   'FAKE_CLAUDE_REFUSE_ON',
   'FAKE_CLAUDE_SUBAGENT_REFUSE_AFTER_MS',
   'FAKE_CLAUDE_SUBAGENT_REFUSE_AGAIN_AFTER_MS',
@@ -187,7 +190,7 @@ export function renewingTokenEndpoint(options: { delayMs?: number } = {}): () =>
 }
 
 /** A stand-in for the person's keyboard: what `press` is given reaches Claude as typed. */
-function keyboard(): { input: TerminalInput; press: (text: string) => void } {
+export function keyboard(): { input: TerminalInput; press: (text: string) => void } {
   let target: ((text: string) => void) | null = null;
   return {
     input: {

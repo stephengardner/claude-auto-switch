@@ -255,6 +255,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
     let askedAt = 0;
     const { exit, lines } = await run(s, async () => {
       askedAt = Date.now();
+      // Renewed just before, so there is a login to save home.
+      claudeSaves(s.folder, loginOf('A', 2), true);
       writeSwitchRequest('B', askedAt, 'seamless', s.context.ctx, process.pid);
       await until(() => switchedTo(s, 'B').length > 0, 15_000);
       await sleep(1_000);
@@ -277,6 +279,7 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
       [s.profile('A'), false],
       [s.folder, false],
     ]);
+    expect(tokenOf(fake.items.get(s.profile('A')))).toBe('a-A-2');
     // B's login, read before and unchanged since, is not read again.
     expect(move.filter((c) => c.dir === s.profile('B'))).toEqual([]);
     expect(tokenOf(fake.items.get(s.folder))).toBe('a-B-1');
@@ -358,6 +361,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
     fake.refuses = (dir, text) => dir === s.folder && tokenOf(text) === 'a-B-1';
     const { exit, lines } = await run(s, async () => {
       askedAt = Date.now();
+      // Renewed just before, so there is a login to save home.
+      claudeSaves(s.folder, loginOf('A', 2), true);
       writeSwitchRequest('B', askedAt, 'seamless', s.context.ctx, process.pid);
       await until(() => said(s, 'could not move this session to "B"').length > 0, 15_000);
       await sleep(1_000);
@@ -369,7 +374,7 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
     const before = fake.calls.filter((c) => c.start >= askedAt && c.end <= (refused?.start ?? 0));
     expect(before.filter((c) => !c.blocking && c.what === 'write').map((c) => c.dir)).toEqual([s.profile('A')]);
     // Rolled back: the session's login and who it says it is are A's.
-    expect(tokenOf(fake.items.get(s.folder))).toBe('a-A-1');
+    expect(tokenOf(fake.items.get(s.folder))).toBe('a-A-2');
     const state = JSON.parse(readFileSync(path.join(s.folder, '.claude.json'), 'utf8')) as { oauthAccount?: { emailAddress?: string } };
     expect(state.oauthAccount?.emailAddress).toBe('a@example.com');
     // Nothing said of B: no announcement left on it, no switch, the active account as it was.
@@ -417,6 +422,8 @@ describe.skipIf(!PTY_AVAILABLE && !process.env.CI)('a move in place under a runn
           writeFileSync(s.exitClaude, '');
         }
       };
+      // Renewed just before, so there is a login to save home.
+      claudeSaves(s.folder, loginOf('A', 2), true);
       writeSwitchRequest('B', Date.now(), 'seamless', s.context.ctx, process.pid);
       await until(() => endedAt > 0, 15_000);
     });

@@ -141,3 +141,33 @@ export function savesOnLeaving(
 ): boolean {
   return !how.temporary || sessionExpiresAt() > storedExpiresAt();
 }
+
+export interface SaveOverEvidence {
+  /** The token endpoint has refused the session's copy. */
+  sessionRefused: boolean;
+  /** The token endpoint has refused the account's stored login. */
+  storedRefused: boolean;
+  /** When each copy's access token expires; 0 when unknown. */
+  sessionExpiresAt: number;
+  storedExpiresAt: number;
+}
+
+/**
+ * Why the session's copy may not be written over the login its account holds,
+ * or null when it may.
+ *
+ * Whose login it is was decided above; this is about which of the two works.
+ * An account's stored login changes while a session is on it: another session
+ * renews it, with or without a new refresh token, or somebody signs in again.
+ * Writing the copy that was refused, or the one that renewal retired, over it
+ * takes a login that works away from every session after this one. Not saving
+ * costs nothing then, since what the account holds is the login to have. A
+ * stored login known to be refused is never worth keeping over one that is not.
+ */
+export function saveWouldLoseLogin(e: SaveOverEvidence): string | null {
+  if (e.sessionRefused) return "the token endpoint refused this session's copy of the login";
+  if (e.storedRefused) return null;
+  return e.storedExpiresAt > e.sessionExpiresAt && e.sessionExpiresAt > 0
+    ? "the account's stored login is newer than this session's copy"
+    : null;
+}

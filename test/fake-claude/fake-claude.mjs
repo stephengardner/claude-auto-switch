@@ -588,18 +588,19 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
   /**
    * A turn refused because the login no longer works, as Claude writes one
    * (measured): its own code, no HTTP status, "Please run /login". Written in
-   * place of a limit when FAKE_CLAUDE_REFUSE_AS is "signed-out".
+   * place of a limit when FAKE_CLAUDE_REFUSE_AS is "signed-out", in the words
+   * FAKE_CLAUDE_SIGNED_OUT_SAYS gives, when it does.
    */
   const signedOutEntry = () => ({
     type: 'assistant',
     isSidechain: false,
     isApiErrorMessage: true,
     error: 'authentication_failed',
-    timestamp: new Date().toISOString(),
+    timestamp: new Date(Date.now() - (Number(process.env.FAKE_CLAUDE_REFUSAL_AGE_MS) || 0)).toISOString(),
     message: {
       model: '<synthetic>',
       role: 'assistant',
-      content: [{ type: 'text', text: 'Login expired · Please run /login' }],
+      content: [{ type: 'text', text: process.env.FAKE_CLAUDE_SIGNED_OUT_SAYS || 'Login expired · Please run /login' }],
     },
   });
 
@@ -718,7 +719,8 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
     if (refuseWhen) {
       const t = setInterval(() => {
         if (!existsSync(refuseWhen)) return;
-        clearInterval(t);
+        // Taken away, so that a test can ask for another.
+        rmSync(refuseWhen, { force: true });
         refuse();
       }, 50);
       if (t.unref) t.unref();
@@ -800,20 +802,43 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
         }
         turnRunning = true;
         setStatus('busy');
+        // What a refused prompt's record gains before the refusal: "step", the
+        // answer to its first step; or an entry that says nothing of the login
+        // in use: an "old" answer, one "synthetic" or a "subagent"'s.
+        const first = refused ? process.env.FAKE_CLAUDE_BEFORE_REFUSAL : undefined;
+        if (first) {
+          const entry = {
+            type: 'assistant',
+            isSidechain: first === 'subagent',
+            timestamp: new Date(Date.now() - (first === 'old' ? 3_600_000 : 0)).toISOString(),
+            message: {
+              model: first === 'synthetic' ? '<synthetic>' : 'claude-opus-5-5',
+              role: 'assistant',
+              content: [{ type: 'text', text: 'one step' }],
+            },
+          };
+          const subagents = path.join(path.dirname(transcript), recordedId, 'subagents');
+          if (first === 'subagent') mkdirSync(subagents, { recursive: true });
+          appendFileSync(first === 'subagent' ? path.join(subagents, 'agent-a1.jsonl') : transcript, `${JSON.stringify(entry)}\n`);
+        }
         setTimeout(() => {
+          // Refused for the login, as the timed refusal is, when that is what this run refuses with.
+          const forLogin = process.env.FAKE_CLAUDE_REFUSE_AS === 'signed-out';
           const answer = refused
-            ? refusalEntry()
+            ? forLogin
+              ? signedOutEntry()
+              : refusalEntry()
             : {
                 type: 'assistant',
                 isSidechain: false,
                 timestamp: new Date().toISOString(),
-                message: { role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
+                message: { model: 'claude-opus-5-5', role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
               };
           appendFileSync(transcript, `${JSON.stringify(answer)}\n`);
-          if (refused) showRefusal(answer);
+          if (refused && !forLogin) showRefusal(answer);
           turnRunning = false;
           setStatus(resting);
-          if (refused) openLimitMenu();
+          if (refused && !forLogin) openLimitMenu();
           if (!refused) answered += 1;
           // Done once it has answered as many prompts as the test waits for,
           // after a moment for whoever is watching to see the answer.
@@ -930,7 +955,7 @@ if (process.env.FAKE_CLAUDE_SESSION_RECORD) {
                   type: 'assistant',
                   isSidechain: false,
                   timestamp: new Date().toISOString(),
-                  message: { role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
+                  message: { model: 'claude-opus-5-5', role: 'assistant', content: [{ type: 'text', text: 'carrying on' }] },
                 };
             const typedAfter =
               refused && process.env.FAKE_CLAUDE_PROMPT_WITH_REFUSAL

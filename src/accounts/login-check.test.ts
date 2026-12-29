@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { askAboutLogin, isOnHold, loginOnHold } from './login-check.js';
 import { credentialFileFingerprint, credentialPath } from './credential-vault.js';
+import { loginWasRejected } from './account-login.js';
 import { rememberDeadLogin } from '../usage/dead-login-store.js';
+import { sha256Fingerprint } from '../util/fingerprint.js';
 import type { LimitProbeResult } from '../usage/limit-probe.js';
 import type { RefreshOutcome } from '../usage/oauth-refresh.js';
 
@@ -68,6 +70,11 @@ describe('asking Anthropic whether a login still works', () => {
     });
   });
 
+  it('cannot tell when the renewal was turned away without a word that the login is finished', async () => {
+    const renew = async (): Promise<RefreshOutcome> => ({ status: 'needs-login', detail: 'token endpoint 401', unproven: true });
+    expect(await askAboutLogin(dir(), { probe: read(turnedAway), renew })).toEqual({ state: 'unknown', detail: 'token endpoint 401' });
+  });
+
   it('cannot tell when the usage endpoint says anything else, and renews nothing', async () => {
     let renewed = 0;
     const renew = async (): Promise<RefreshOutcome> => {
@@ -87,6 +94,74 @@ describe('asking Anthropic whether a login still works', () => {
     for (const status of ['busy', 'unavailable', 'not-needed'] as const) {
       const check = await askAboutLogin(dir(), { probe: read(turnedAway), renew: async () => ({ status }) });
       expect(check.state, status).toBe('unknown');
+    }
+  });
+});
+
+describe('a login Claude was just refused with', () => {
+  const rateLimited: LimitProbeResult = { verdict: 'unknown', detail: 'status 429' };
+
+  it('goes straight to the token endpoint when Claude said its token expired', async () => {
+    const login = dir();
+    let reads = 0;
+    const asked: string[] = [];
+    const check = await askAboutLogin(login, {
+      probe: async () => {
+        reads += 1;
+        return rateLimited;
+      },
+      renew: async (_dir, rejected) => {
+        asked.push(rejected);
+        return { status: 'refreshed' };
+      },
+      refused: { expired: true },
+    });
+    expect(check).toEqual({ state: 'renewed' });
+    expect(reads).toBe(0);
+    // For the access token the login holds, and no other.
+    expect(asked).toEqual([sha256Fingerprint(login)]);
+  });
+
+  it('is still asked of the token endpoint when the usage read cannot answer', async () => {
+    const login = dir();
+    const asked: string[] = [];
+    const check = await askAboutLogin(login, {
+      probe: read(rateLimited),
+      renew: async (_dir, rejected) => {
+        asked.push(rejected);
+        return { status: 'needs-login', detail: SIGNED_OUT };
+      },
+      refused: { expired: false },
+    });
+    expect(check).toEqual({ state: 'finished', detail: SIGNED_OUT, onHold: false });
+    expect(asked).toEqual([sha256Fingerprint(login)]);
+  });
+
+  it('is renewed for the token it held then, not for one signed in with while its usage was being read', async () => {
+    const login = dir();
+    const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: path.join(login, 'home') } };
+    const check = await askAboutLogin(login, {
+      ctx,
+      // With no refresh token, so a refusal of its token would end it.
+      probe: async (file) => {
+        writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'signed-in-since', expiresAt: Date.now() + 3_600_000 } }));
+        return rateLimited;
+      },
+      refused: { expired: false },
+    });
+    expect(loginWasRejected(login, ctx)).toBe(false);
+    expect(check.state).toBe('unknown');
+  });
+
+  it('is not called finished for want of a refresh token when the refusal may be about the login before it', async () => {
+    // An empty one is none.
+    for (const [late, none] of [[true, {}], [false, {}], [true, { refreshToken: '' }], [false, { refreshToken: '' }]] as const) {
+      const login = dir();
+      writeFileSync(credentialPath(login), JSON.stringify({ claudeAiOauth: { accessToken: login, ...none } }));
+      const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: path.join(login, 'home') } };
+      const check = await askAboutLogin(login, { ctx, probe: read(rateLimited), refused: { expired: false, late } });
+      expect(check.state).toBe(late ? 'unknown' : 'finished');
+      expect(loginWasRejected(login, ctx)).toBe(!late);
     }
   });
 });

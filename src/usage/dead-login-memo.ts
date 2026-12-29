@@ -39,6 +39,11 @@ export function rememberRefused(fingerprint: string | null, detail: string): voi
   if (fingerprint !== null) refused.set(fingerprint, detail);
 }
 
+/** Forget one, for when Anthropic accepts the login after all. */
+export function forgetRefused(fingerprint: string): void {
+  refused.delete(fingerprint);
+}
+
 /**
  * Forget everything. Only for tests: a process that has seen a dead login
  * should keep knowing it, and each test needs to start from nothing.

@@ -4,12 +4,19 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   decidePull,
+  loginNotHomeSteps,
   pullProfileIntoSession,
   pullProfileIntoSessionAsync,
   recoverLoginFromLiveSession,
   type PullEvidence,
 } from './credential-sync.js';
-import { credentialPath, credentialFingerprint } from './credential-vault.js';
+import { credentialFileFingerprint, credentialPath, credentialFingerprint } from './credential-vault.js';
+import { forgetKeptRenewal, keepRenewal } from './kept-renewal.js';
+import { keychainBlocking } from './keychain-view.js';
+import { runBlocking } from '../util/steps.js';
+import { sha256Fingerprint } from '../util/fingerprint.js';
+import { rememberDeadLogin } from '../usage/dead-login-store.js';
+import { readCredentialEvents } from './credential-log.js';
 import { takeLease } from '../session/lease.js';
 
 function evidence(overrides: Partial<PullEvidence> = {}): PullEvidence {
@@ -57,6 +64,12 @@ describe('whether the profile login replaces the session copy', () => {
 
   it('never pulls from a profile with no usable login', () => {
     expect(decidePull(evidence({ profileUsable: false })).pull).toBe(false);
+  });
+
+  it('never pulls a login the token endpoint refused, however fresh it looks', () => {
+    // Its expiry was written before it was revoked, and the session's own copy may still work.
+    expect(decidePull(evidence({ profileRefused: true })).pull).toBe(false);
+    expect(decidePull(evidence({ profileRefused: true, sessionRefused: true })).pull).toBe(false);
   });
 
   it('still pulls when identities are unrecorded, on freshness alone', () => {
@@ -134,6 +147,45 @@ describe('carrying a renewal into a running session', () => {
     expect(credentialFingerprint(session)).not.toBe(credentialFingerprint(profile));
   });
 
+  it('leaves a login somebody signed in with alone, when it took the refused one\'s place meanwhile', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'cas-sync-'));
+    const profile = dirWithLogin(root, 'profile', 'stored', 5_000);
+    const session = dirWithLogin(root, 'session', 'refused', 9_000, 'a@example.com');
+    const refused = credentialFingerprint(session);
+    // /login, while the refused copy was being asked about.
+    dirWithLogin(root, 'session', 'signed-in-again', 9_500);
+    const account = { name: 'work', dir: profile, email: 'a@example.com' };
+    expect(await pullProfileIntoSessionAsync(account, session, scratch(root), { refused })).toBe('skipped');
+    expect(credentialFingerprint(session)).not.toBe(credentialFingerprint(profile));
+  });
+
+  it("does not carry in an account's login known to be refused, though it expires later than the session's", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'cas-sync-'));
+    const profile = dirWithLogin(root, 'profile', 'revoked', 9_000);
+    const session = dirWithLogin(root, 'session', 'working', 5_000, 'a@example.com');
+    const ctx = scratch(root);
+    rememberDeadLogin(credentialFileFingerprint(profile), 'Refresh token not found or invalid', ctx);
+    const account = { name: 'work', dir: profile, email: 'a@example.com' };
+    const before = credentialFingerprint(session);
+    expect(await pullProfileIntoSessionAsync(account, session, ctx)).toBe('skipped');
+    expect(pullProfileIntoSession(account, session, ctx)).toBe('skipped');
+    expect(credentialFingerprint(session)).toBe(before);
+  });
+
+  it("carries the account's login over a session copy the token endpoint just refused, however long it says it has", async () => {
+    // Claude was refused with this session's copy and the token endpoint
+    // refused to renew it, while the account's stored login is another one
+    // that works. The dead copy's later expiry must not keep the working one out.
+    const root = mkdtempSync(path.join(tmpdir(), 'cas-sync-'));
+    const profile = dirWithLogin(root, 'profile', 'working', 5_000);
+    const session = dirWithLogin(root, 'session', 'refused', 9_000, 'a@example.com');
+    const account = { name: 'work', dir: profile, email: 'a@example.com' };
+    expect(await pullProfileIntoSessionAsync(account, session, scratch(root), { refused: credentialFingerprint(session) })).toBe(
+      'pulled',
+    );
+    expect(credentialFingerprint(session)).toBe(credentialFingerprint(profile));
+  });
+
   it('does the same on timers for a running session, by the same rules', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'cas-sync-'));
     const profile = dirWithLogin(root, 'profile', 'new', 9_000);
@@ -207,6 +259,21 @@ describe('recovering a dead profile login from a live session', () => {
         .recovered,
     ).toBe(false);
     expect(credentialFingerprint(profile)).toBe(before);
+  });
+
+  it('never calls the copy it adopts a working one, since nothing here asked Anthropic', () => {
+    // An idle session's copy can be as dead as the profile's, which only the
+    // check after this one finds out.
+    const { root, c } = home();
+    const profile = dirWithLogin(root, 'profile', 'dead', 1);
+    const live = dirWithLogin(root, 'live-session', 'also-dead', 9_000, 'a@example.com');
+    takeLease('work', live, c);
+    expect(
+      recoverLoginFromLiveSession({ name: 'work', dir: profile, email: 'a@example.com' }, null, c).recovered,
+    ).toBe(true);
+    const said = readCredentialEvents(10, c).map((e) => e.detail ?? '');
+    expect(said).toHaveLength(1);
+    expect(said[0]).not.toMatch(/working/);
   });
 
   it('never adopts from the session that is asking', () => {
@@ -328,5 +395,57 @@ describe('the MCP logins in the stores a login is carried between', () => {
     expect(result.recovered).toBe(true);
     expect(textOf(profile)).toBe(login('fresh', 9_000, mcp(1)));
     expect(textOf(live)).toBe(login('fresh', 9_000, mcp(2)));
+  });
+});
+
+describe('what a session holds of a login that its own account does not', () => {
+  const login = (refresh: string, expiresAt: number): string =>
+    JSON.stringify({ claudeAiOauth: { accessToken: `a-${refresh}`, refreshToken: refresh, expiresAt } });
+  /** The account's folder holding `stored` and the session's `own`, null for no login, and what is not home of it. */
+  const folders = (stored: string | null, own: string | null) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'cas-not-home-'));
+    const ctx = { env: { CLAUDE_AUTO_SWITCH_HOME: root, HOME: root, USERPROFILE: root } };
+    const [dir, session] = ['account', 'session'].map((name) => path.join(root, name)) as [string, string];
+    for (const [at, text] of [[dir, stored], [session, own]] as const) {
+      mkdirSync(at, { recursive: true });
+      if (text !== null) writeFileSync(credentialPath(at), text);
+    }
+    const left = () => runBlocking(loginNotHomeSteps({ name: 'work', dir }, session, ctx, keychainBlocking));
+    return { ctx, session, left };
+  };
+
+  it('is nothing where both hold the same login, and where the session holds none', () => {
+    expect(folders(login('r-1', 9_000), login('r-1', 9_000)).left()).toBeNull();
+    expect(folders(login('r-1', 9_000), null).left()).toBeNull();
+    expect(folders(null, JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0 } })).left()).toBeNull();
+  });
+
+  it('is its own login, naming the one it takes the place of', () => {
+    const own = login('r-2', 9_000);
+    expect(folders(login('r-1', 1_000), own).left()).toEqual({ retired: sha256Fingerprint('r-1'), login: own });
+    expect(folders(null, own).left()).toEqual({ retired: null, login: own });
+  });
+
+  it('is not a login older than the one its account holds, nor one refused since', () => {
+    // Kept beside a newer one, and naming it as the one it retired, it would be saved over that.
+    expect(folders(login('r-3', 9_000), login('r-1', 1_000)).left()).toBeNull();
+    const f = folders(login('r-1', 1_000), login('r-2', 9_000));
+    rememberDeadLogin(sha256Fingerprint(login('r-2', 9_000)), 'refused', f.ctx);
+    expect(f.left()).toBeNull();
+  });
+
+  it('is the renewal still kept beside its login, until the account holds one as new', () => {
+    const [first, renewed] = [login('r-1', 1_000), login('r-2', 9_000)];
+    const f = folders(first, first);
+    keepRenewal(f.session, renewed, sha256Fingerprint('r-1'));
+    expect(f.left()).toEqual({ retired: sha256Fingerprint('r-1'), login: renewed });
+    forgetKeptRenewal(f.session);
+    expect(f.left()).toBeNull();
+    // Then not the login it retired either, though that says it has longer left.
+    for (const own of [first, login('r-1', 99_000)]) {
+      const taken = folders(renewed, own);
+      keepRenewal(taken.session, renewed, sha256Fingerprint('r-1'));
+      expect(taken.left()).toBeNull();
+    }
   });
 });

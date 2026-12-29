@@ -82,6 +82,8 @@ export interface CarryOnView {
   endedOnEnter: boolean;
   /** When Claude last recorded a prompt typed at its terminal; 0 for never. */
   promptAt: number;
+  /** When it last recorded an answer to its main thread; 0 for never, or when that thread was refused since. */
+  answeredAt: number;
   /** Whether Claude has asked the terminal to mark pastes (see paste-mode). */
   readsPastes: boolean;
   /** When a subagent's record was last seen to grow; 0 for never. */
@@ -138,12 +140,24 @@ export interface CarryOnOptions {
   /** When the login under Claude was replaced. */
   movedAt: number;
   /**
+   * When the turn was refused, for one refused for its login: what somebody
+   * has been typing since then they are typing about it, so they are there to
+   * carry on themselves, and the draft is not to be lost to a relaunch. A
+   * usage wall leaves it out: only a key pressed after the move counts then.
+   */
+  refusedAt?: number;
+  /**
    * The main thread stopped on the limit, so the session waits until it is
    * told to carry on. False when only a subagent met it.
    */
   stalled: boolean;
   /** Whether a relaunch would hand this prompt over (a run with a prompt of its own keeps that one). */
   canRelaunch: boolean;
+  /**
+   * The login under this Claude works again, on the account it was on: nothing
+   * asks for a relaunch but the prompt, so one is never made over a draft.
+   */
+  keepsDraft?: boolean;
   timing?: Partial<CarryOnTiming>;
 }
 
@@ -174,13 +188,15 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
         taken = true;
       if (!taken) {
         if (view.now - typedAt < t.submitMs) return wait;
+        if (view.lastKeyAt > typedAt) return { do: 'done', outcome: 'attended', why: 'somebody is at the keyboard' };
         return giveUp('it was typed, but Claude did not take it as a prompt');
       }
       return view.now - typedAt >= t.answerMs
         ? { do: 'done', outcome: 'delivered', why: 'Claude took it and was not refused' }
         : wait;
     }
-    if (view.lastKeyAt >= options.movedAt) {
+    const typingSince = options.refusedAt !== undefined && view.lastKeyAt >= options.refusedAt && !inputBoxEmpty(view);
+    if (view.lastKeyAt >= options.movedAt || typingSince) {
       return { do: 'done', outcome: 'attended', why: 'somebody is at the keyboard' };
     }
     if (refusedTooOften)
@@ -217,6 +233,10 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
     prompt: options.prompt,
     step(view) {
       const step = decide(view);
+      // Asked once it is due, no sooner: until then a turn that went on can still be refused.
+      if ((step.do === 'type' || step.do === 'relaunch') && view.answeredAt > (options.refusedAt ?? Infinity)) {
+        return { do: 'done', outcome: 'attended', why: 'a turn was answered since' };
+      }
       if (step.do !== 'relaunch') return step;
       // Never while Claude is busy: that is a turn, or a subagent, and ending
       // those is what typing the prompt exists to avoid. It waits them out.
@@ -224,7 +244,11 @@ export function createCarryOn(options: CarryOnOptions): CarryOn {
       // where Claude's word cannot: behind a dialog it says only "waiting".
       const subagentWriting =
         view.subagentWroteAt > 0 && view.now - view.subagentWroteAt < t.blockedMs;
-      return view.status?.status === 'busy' || subagentWriting ? wait : step;
+      if (view.status?.status === 'busy' || subagentWriting) return wait;
+      if (options.keepsDraft && !inputBoxEmpty(view)) {
+        return { do: 'done', outcome: 'left', why: 'the login works again, and a draft is in the input box, which is left as it is' };
+      }
+      return step;
     },
     dismissed(now) {
       dismissals += 1;

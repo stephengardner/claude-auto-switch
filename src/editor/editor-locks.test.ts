@@ -197,6 +197,20 @@ describe("a renewal the editor's folder could not be written with", () => {
     expect(itemToken(s)).toBe('a-A-2');
   });
 
+  it('is not what the folder gets when somebody signed in again while it was made: that sign-in is', async () => {
+    const s = await dueInTheKeychain();
+    const outcome = await refreshCredentialIfExpired(profileDir(s, 'A'), {
+      ctx: s.context.ctx,
+      fetchImpl: () => {
+        writeFileSync(path.join(profileDir(s, 'A'), '.credentials.json'), login('A', 3));
+        return Promise.resolve(tokenResponse('A', 2));
+      },
+    });
+
+    expect(outcome.status).toBe('not-needed');
+    expect(itemToken(s)).toBe('a-A-3');
+  });
+
   it("stays queued when what the folder holds cannot be read as it is made, and is made at the next look", async () => {
     const s = await scene();
     keychain.set(s.folder, login('A', 1));

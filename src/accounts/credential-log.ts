@@ -43,11 +43,13 @@ export const CREDENTIAL_EVENT_REASONS = [
   'idle-renewal',
   /** renewed: an expired login renewed as a session started on it. */
   'renewed-before-start',
+  /** renewed: Claude was refused with a login in the middle of a session, and renewing it worked. */
+  'renewed-after-refusal',
   /** installed: a profile sharing a login that was just renewed was given the renewal. */
   'carried-shared-login',
   /** installed: a login renewed elsewhere was carried into a running session. */
   'carried-into-session',
-  /** installed: a dead stored login was replaced by a running session's working one. */
+  /** installed: a dead stored login was replaced by a running session's copy, which is then checked. */
   'adopted-from-session',
   /** installed: a renewal kept when its save failed was saved. */
   'kept-renewal-saved',
@@ -69,6 +71,8 @@ export const CREDENTIAL_EVENT_REASONS = [
   'editor-may-be-using-it',
   /** refused: the editor holds a newer copy of this login that ccx could not yet confirm is this account's. */
   'editor-copy-unconfirmed',
+  /** refused: a session's copy was not saved home, since the stored login is newer or the copy was refused. */
+  'stored-login-kept',
   /** rolled-back: the stored login had been saved cut short, so the copy kept before it was put back. */
   'saved-cut-short',
   /** signed-out: the session had no login, so the stored one was left alone. */
