@@ -77,6 +77,9 @@ semantic versioning.
   lets go of it only once its own account's folder holds it, read back. A folder
   that does not take the login keeps the renewal beside it, to be saved from
   there, and the event log says so; a move in place waits until it is saved.
+  Which of two logins is the newer is still judged by how long each says it
+  lasts, as before: a computer clock set back between two renewals can keep the
+  older one, and the next session on that account then asks for a sign-in.
 - **"Adopted the working one" is said only of a login that was checked.** A
   session start whose stored login was dead took a live session's copy and
   said it had adopted a working login before asking about it; that copy was
