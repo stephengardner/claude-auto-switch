@@ -72,8 +72,11 @@ semantic versioning.
 - **A renewal whose save failed goes home with its own account.** ccx keeps such
   a renewal beside the session's login and saves it a few seconds later. When
   the session had moved to another account by then, it was put in the place of
-  that account's login, and saved as that account's when the session ended. The
-  move now saves it first, and is tried again while it cannot.
+  that account's login, and saved as that account's when the session ended. One
+  save that failed as the session moved could lose it altogether. A session now
+  lets go of it only once its own account's folder holds it, read back. A folder
+  that does not take the login keeps the renewal beside it, to be saved from
+  there, and the event log says so; a move in place waits until it is saved.
 - **"Adopted the working one" is said only of a login that was checked.** A
   session start whose stored login was dead took a live session's copy and
   said it had adopted a working login before asking about it; that copy was

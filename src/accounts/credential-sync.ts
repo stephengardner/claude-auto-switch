@@ -16,6 +16,7 @@ import { copyCredentialSteps, readCredentialSteps } from './credential-storage.j
 import { keychainBlocking, keychainOnTimers, type KeychainIo } from './keychain-view.js';
 import { runBlocking, runOnTimers, type Steps } from '../util/steps.js';
 import { logCredentialEvent } from '../accounts/credential-log.js';
+import { newerThanStored, readKept, type KeptRenewal } from './kept-renewal.js';
 import { liveLeases } from '../session/lease.js';
 import { saveWouldLoseLogin } from './save-back.js';
 import type { PathCtx } from '../config/paths.js';
@@ -290,6 +291,8 @@ export function* savingWouldLoseSteps(
   io: KeychainIo,
 ): Steps<string | null> {
   const session = yield* loginOrNull(credentialPath(sessionDir), io);
+  const retired = readKept(sessionDir)?.retired ?? null;
+  if (session !== null && retired !== null && loginTextFingerprint(session) === retired) return 'its renewal is still to be saved';
   const { profileUsable, profileRefused, sessionExpiresAt, profileExpiresAt } = yield* readPullEvidenceSteps(
     account,
     sessionDir,
@@ -303,6 +306,22 @@ export function* savingWouldLoseSteps(
     sessionExpiresAt,
     storedExpiresAt: profileExpiresAt,
   });
+}
+
+/** What `sessionDir` holds of `account`'s login that its own folder does not: a renewal kept there, else its login. */
+export function* loginNotHomeSteps(
+  account: SyncAccount,
+  sessionDir: string,
+  ctx: PathCtx,
+  io: KeychainIo,
+): Steps<KeptRenewal | null> {
+  const stored = yield* loginOrNull(credentialPath(account.dir), io);
+  const kept = readKept(sessionDir);
+  if (kept !== null && newerThanStored(kept, stored)) return kept;
+  const login = yield* loginOrNull(credentialPath(sessionDir), io);
+  const retired = stored === null ? null : loginTextFingerprint(stored);
+  if (login === null || !usableLoginText(login) || loginTextFingerprint(login) === retired) return null;
+  return (yield* savingWouldLoseSteps(account, sessionDir, ctx, io)) === null ? { retired, login } : null;
 }
 
 function* loginOrNull(file: string, io: KeychainIo): Steps<string | null> {

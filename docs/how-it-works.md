@@ -176,18 +176,22 @@ for up to a day.
 **A renewal is kept until it is saved.** Renewing a login retires the old one
 with Anthropic before the new one is saved, so a save that failed used to lose
 the account. ccx now writes each renewal first to an owner-only file beside the
-login, `.credentials.renewed.json`, and removes it once the save worked. When
-the save fails, no renewal is sent for that account until the kept one is
+login, `.credentials.renewed.json`, and removes it once the save is read back.
+When the save fails, no renewal is sent for that account until the kept one is
 saved, since what is stored is the login it retired, and the next look at that
 account saves it, if it is newer than what is stored: the next renewal check,
 a usage refresh, a running session (every 5 seconds for its own folder and
 account, and as it ends), and `ccx doctor --fix`, which does this before it
-puts back a login cut short. A session that moves off the account saves it
-first, so it goes home with that account's login and never lands in the next
-one's place. A renewal of a login other profiles shared is carried to them then, and into the
-editor's folder when that holds the login it retired. Nothing that copies or
-hands back a folder's files takes the kept file for a login, and `ccx doctor`
-names an account with one waiting.
+puts back a login cut short. A renewal of a login other profiles shared is
+carried to them then, and into the editor's folder when that holds the login it
+retired. A session that moves off the account, or ends, lets go of a renewed
+login only once the account's own folder holds it, so it never lands in the next
+one's place. Where that folder does not take the login, the renewal is kept
+there and saved by the next look: a move in place is tried again until it is, a
+relaunch goes ahead. The event log says so, and when the folder took no file
+either. A session that is killed takes a renewal only it held with it. Nothing
+that copies or hands back a folder's files takes the kept file for a login, and
+`ccx doctor` names an account with one waiting.
 
 **Detecting a finished login.** A login can be revoked long before its stored
 expiry: signed out at claude.ai, or the account put on hold. ccx asks Anthropic

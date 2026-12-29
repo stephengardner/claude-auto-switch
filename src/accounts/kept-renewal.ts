@@ -25,7 +25,7 @@ import { mergeMcpLogins } from './mcp-logins.js';
  */
 export const KEPT_RENEWAL_FILE = '.credentials.renewed.json';
 
-interface KeptRenewal {
+export interface KeptRenewal {
   /** The login the renewal retired, as loginTextFingerprint gives it. */
   retired: string | null;
   /** The renewed login, as it was to be saved. */
@@ -42,6 +42,8 @@ export function hasKeptRenewal(dir: string): boolean {
 
 /** Keep `login`, a renewal of the login `retired` names, in `dir`. False when it could not be written. */
 export function keepRenewal(dir: string, login: string, retired: string | null): boolean {
+  const there = readKept(dir);
+  if (there?.login === login && there.retired === retired) return true;
   try {
     writeSecretFile(keptRenewalPath(dir), `${JSON.stringify({ retired, login } satisfies KeptRenewal)}\n`);
     return true;
@@ -59,7 +61,7 @@ export function forgetKeptRenewal(dir: string): void {
   }
 }
 
-function readKept(dir: string): KeptRenewal | null {
+export function readKept(dir: string): KeptRenewal | null {
   try {
     const parsed = JSON.parse(readFileSync(keptRenewalPath(dir), 'utf8')) as Partial<KeptRenewal> | null;
     if (typeof parsed?.login !== 'string' || !usableLoginText(parsed.login)) return null;
@@ -84,7 +86,7 @@ function expiresAt(text: string): number {
  * the one the renewal retired, or another that expires sooner. A sign-in
  * since, a renewal made another way, or a login with no expiry is not older.
  */
-function newerThanStored(kept: KeptRenewal, stored: string | null): boolean {
+export function newerThanStored(kept: KeptRenewal, stored: string | null): boolean {
   if (stored === null || !usableLoginText(stored)) return true;
   if (kept.retired !== null && loginTextFingerprint(stored) === kept.retired) return true;
   const storedExpiry = expiresAt(stored);
@@ -122,8 +124,8 @@ export function* takeUpKeptRenewalSteps(dir: string, io: KeychainIo, lockWaitMs?
   }
 }
 
-/** The same, for a caller that holds the login's lock already. */
-export function* saveKeptRenewalSteps(dir: string, io: KeychainIo): Steps<TakeUp> {
+/** The same, for a caller that holds the login's lock already, and removes the file of one saved itself if `staysKept`. */
+export function* saveKeptRenewalSteps(dir: string, io: KeychainIo, staysKept = false): Steps<TakeUp> {
   const kept = readKept(dir);
   if (kept === null) return { state: 'none' };
   const file = credentialPath(dir);
@@ -142,10 +144,12 @@ export function* saveKeptRenewalSteps(dir: string, io: KeychainIo): Steps<TakeUp
   }
   try {
     yield* writeCredentialSteps(file, (current) => mergeMcpLogins(kept.login, current, 'folder'), io);
+    const now = loginTextFingerprint(yield* readCredentialSteps(file, io));
+    if (now !== loginTextFingerprint(kept.login)) throw new Error('it was not there when read back');
   } catch (error) {
     return { state: 'later', detail: `it could not be saved (${thrownReason(error)})` };
   }
-  forgetKeptRenewal(dir);
+  if (!staysKept) forgetKeptRenewal(dir);
   return { state: 'saved', retired: kept.retired };
 }
 

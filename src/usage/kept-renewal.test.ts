@@ -1,11 +1,12 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { refreshCredentialIfExpired } from './oauth-refresh.js';
 import { refreshUsage } from './usage-store.js';
 import { forgetRefusals } from './dead-login-memo.js';
 import { doctorCommand } from '../commands/doctor.js';
+import { keepRenewal, takeUpKeptRenewal } from '../accounts/kept-renewal.js';
 import { addAccount } from '../accounts/registry.js';
 import { loadConfig } from '../config/config.js';
 import { takeLease } from '../session/lease.js';
@@ -20,7 +21,7 @@ import type { CliContext } from '../context.js';
  * The Keychain is a map here, never the real one, and every save to it can be
  * made to fail.
  */
-const keychain = vi.hoisted(() => ({ items: new Map<string, string>(), failSaves: 0 }));
+const keychain = vi.hoisted(() => ({ items: new Map<string, string>(), failSaves: 0, loseSaves: 0 }));
 vi.mock('../accounts/keychain.js', () => {
   const read = vi.fn((dir: string) => keychain.items.get(dir) ?? null);
   const write = vi.fn((dir: string, text: string) => {
@@ -28,7 +29,8 @@ vi.mock('../accounts/keychain.js', () => {
       keychain.failSaves -= 1;
       throw new Error('Could not save the profile login in macOS Keychain');
     }
-    keychain.items.set(dir, text);
+    if (keychain.loseSaves > 0) keychain.loseSaves -= 1;
+    else keychain.items.set(dir, text);
   });
   const remove = vi.fn((dir: string) => {
     keychain.items.delete(dir);
@@ -134,6 +136,7 @@ async function renewWithSaveFailing(dir: string, endpoint: { fetchImpl: typeof f
 beforeEach(() => {
   keychain.items.clear();
   keychain.failSaves = 0;
+  keychain.loseSaves = 0;
   // Every test starts its logins from the same texts, so a refusal one meets must not follow into the next.
   forgetRefusals();
 });
@@ -325,6 +328,34 @@ describe('a renewal whose save fails', () => {
     );
     expect(saved.mcpOAuth).toEqual(mcp(2));
     expect(endpoint.sent).toEqual(['r-1']);
+  });
+});
+
+describe('the file a renewal is kept in', () => {
+  const kept = () => {
+    const { root } = home();
+    const dir = profile(root, 'A', loginText('r-1', NOW + HOUR));
+    const keep = () => keepRenewal(dir, loginText('r-2', NOW + 8 * HOUR), sha256Fingerprint('r-1'));
+    expect(keep()).toBe(true);
+    return { dir, file: path.join(dir, KEPT), keep };
+  };
+
+  it('stays until the login is read back where it was saved', async () => {
+    const { dir, file } = kept();
+    // A save that says it was made, and was not.
+    keychain.loseSaves = 1;
+    expect(await takeUpKeptRenewal(dir)).toMatchObject({ state: 'later' });
+    expect(existsSync(file)).toBe(true);
+    expect(await takeUpKeptRenewal(dir)).toMatchObject({ state: 'saved' });
+    expect(refreshTokenOf(keychain.items.get(dir))).toBe('r-2');
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('is not written again for the login it holds', () => {
+    const { file, keep } = kept();
+    utimesSync(file, 1_000, 1_000);
+    expect(keep()).toBe(true);
+    expect(statSync(file).mtimeMs).toBe(1_000_000);
   });
 });
 

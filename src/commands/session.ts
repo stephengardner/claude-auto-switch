@@ -117,7 +117,7 @@ import {
   nudgeLoginReread,
 } from '../accounts/credential-vault.js';
 import { hasLogin, hasWorkingLogin, loginWasRejected } from '../accounts/account-login.js';
-import { saveKeptRenewalSteps } from '../accounts/kept-renewal.js';
+import { forgetKeptRenewal, keepRenewal, saveKeptRenewalSteps } from '../accounts/kept-renewal.js';
 import {
   askAboutLogin,
   isOnHold,
@@ -139,6 +139,7 @@ import { carryTargets } from '../accounts/duplicate-guard.js';
 import type { McpMode } from '../accounts/mcp-logins.js';
 import { parkMcpLoginsSteps } from '../accounts/mcp-park.js';
 import {
+  loginNotHomeSteps,
   pullProfileIntoSessionAsync,
   recoverLoginFromLiveSession,
   savingWouldLoseSteps,
@@ -993,6 +994,15 @@ export async function runInteractiveHotSwap(
       );
     }
   };
+  const mayGoHome = (account: Account, confirmedOwner?: string | null) =>
+    decideSaveBack({
+      ...(confirmedOwner !== undefined ? { confirmedOwner } : {}),
+      sessionEmail: sessionIdentityEmail(sessionDir),
+      ...(account.email ? { accountEmail: account.email } : {}),
+      sessionIdentity: identityKey(sessionDir),
+      accountIdentity: identityKey(account.dir),
+      accountName: account.name,
+    });
   const saveBackSteps = function* (
     account: Account,
     confirmedOwner: string | null | undefined,
@@ -1044,14 +1054,7 @@ export async function runInteractiveHotSwap(
     // which can already be wrong by the time we look at it.
     // The decision itself lives in decideSaveBack, where it can be tested. It
     // was inline here, untested, and a gap in it went unnoticed for that reason.
-    const decision = decideSaveBack({
-      ...(confirmedOwner !== undefined ? { confirmedOwner } : {}),
-      sessionEmail: sessionIdentityEmail(sessionDir),
-      ...(account.email ? { accountEmail: account.email } : {}),
-      sessionIdentity: identityKey(sessionDir),
-      accountIdentity: identityKey(account.dir),
-      accountName: account.name,
-    });
+    const decision = mayGoHome(account, confirmedOwner);
     if (!decision.save) {
       // Log ONLY, never the screen, whoever owns it. This is ccx explaining an
       // internal decision the operator cannot act on mid-session, it can fire on
@@ -1284,6 +1287,20 @@ export async function runInteractiveHotSwap(
   let pulling = false;
   /** The last pull, settled or not: the session's end waits for it before saving its login home. */
   let lastPull: Promise<unknown> = Promise.resolve();
+  /** What was said of a login its own account's folder did not take, until it does. */
+  let notHome = '';
+  /** Whether `account`'s own folder holds what this session has of its login, read back. What it does not is kept there. */
+  const isHomeSteps = function* (account: Account, io: KeychainIo): Steps<boolean> {
+    const left = mayGoHome(account).save ? yield* loginNotHomeSteps(account, sessionDir, context.ctx, io) : null;
+    const kept = left !== null && keepRenewal(account.dir, left.login, left.retired);
+    const said =
+      left && `this session's login could not be taken home to "${account.name}": its folder ` +
+      (kept ? 'keeps it beside its own, to be saved from there' : 'took no file either, so it may ask for a sign-in');
+    const data = { account: account.name, direction: 'home', kept };
+    if (said && said !== notHome) logEvent(said, { kind: 'credential-sync', data });
+    notHome = said ?? '';
+    return left === null;
+  };
   const saidKeptSaved = (account: Account): void =>
     logEvent("saved this session's renewed login, kept when its save failed", {
       kind: 'credential-sync',
@@ -1382,15 +1399,14 @@ export async function runInteractiveHotSwap(
             if (!leaving || leaving.name === account.name) return;
             // A renewal kept when its save failed goes home with this account's login. Left here, the next
             // look would put it in the place of the login this move brings, and the session's end save it as
-            // that account's. Where it cannot be saved now, that login could not be either: tried again.
-            const kept = yield* saveKeptRenewalSteps(sessionDir, io);
+            // that account's. So its file goes last, once that account's own folder holds it.
+            const kept = yield* saveKeptRenewalSteps(sessionDir, io, true);
             if (kept.state === 'saved') saidKeptSaved(leaving);
-            if (kept.state === 'later' && how.underClaude) throw new LoginBusy();
             const temporary = how.temporary === true;
             // Both read only for a visit, the one case savesOnLeaving compares them.
             const sessionAt = temporary ? yield* readExpiresAtSteps(sessionCreds, io) : 0;
             const storedAt = temporary ? yield* readExpiresAtSteps(path.join(leaving.dir, CREDS), io) : 0;
-            if (savesOnLeaving({ temporary }, () => sessionAt, () => storedAt)) {
+            if (kept.state !== 'later' && savesOnLeaving({ temporary }, () => sessionAt, () => storedAt)) {
               const wait = how.underClaude ? 0 : undefined;
               // Half the time a refused turn's move waits, and it saves without the account's lock: a relaunch costs more.
               const longEnough = Date.now() - (reliefWaitingSince ?? Infinity) >= (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS) / 2;
@@ -1398,6 +1414,11 @@ export async function runInteractiveHotSwap(
               // Not left behind unsaved: the move is tried again, as for Claude's own locks.
               if (saved === 'busy') throw new LoginBusy();
             }
+            // Nor when a save failed, home or here, where the next login would not be taken either. A relaunch does
+            // not wait: what its account's folder keeps is saved from there.
+            const home = yield* isHomeSteps(leaving, io);
+            if (how.underClaude && (!home || kept.state === 'later')) throw new LoginBusy();
+            forgetKeptRenewal(sessionDir);
           },
           // What we just put there is by definition already in the profile, so it
           // is not a change to mirror back.
@@ -3042,8 +3063,9 @@ export async function runInteractiveHotSwap(
           if (!waiting.said && Date.now() - waiting.since >= (context.moveLockWaitMs ?? MOVE_LOCK_WAIT_MS)) {
             waiting.said = true;
             notice(
-              `the move to "${target.name}" is waiting: Claude in this session is using its login, so this session ` +
-                `stays on "${from}" until it lets go, and ccx moves it then`,
+              `the move to "${target.name}" is waiting: ` +
+                (notHome ? `"${from}" did not take this session's login` : 'Claude in this session is using its login') +
+                `, so this session stays on "${from}" until it ${notHome ? 'does' : 'lets go'}, and ccx moves it then`,
               switchDetail.waiting(from, target.name, request?.reason ?? 'asked'),
             );
           }
@@ -3675,7 +3697,9 @@ export async function runInteractiveHotSwap(
   }
   finishWithLease(announced, {
     saveBack: () => {
-      if (current) saveBack(current, undefined, undefined, 'park');
+      if (!current) return;
+      saveBack(current, undefined, undefined, 'park');
+      runBlocking(isHomeSteps(current, keychainBlocking));
     },
     releaseLease: (name) => releaseLease(name, context.ctx),
   });
